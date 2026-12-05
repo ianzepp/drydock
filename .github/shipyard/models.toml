@@ -1,0 +1,42 @@
+# Repo-level model overrides (inherits runner providers/tiers/roles for everything else).
+inherit_runner = true
+
+[[roles]]
+name = "ceo"
+order = 1
+provider = "codex"
+route = "codex"
+model = "gpt-6.1-terra"
+reasoning = "medium"
+budget_min = 25
+enabled = true
+
+[[roles]]
+name = "ceo"
+order = 2
+provider = "zai"
+route = "zai"
+model = "glm-5.3"
+reasoning = "high"
+budget_min = 30
+enabled = true
+
+[[roles]]
+name = "cto"
+order = 1
+provider = "codex"
+route = "codex"
+model = "gpt-6.1-sol"
+reasoning = "medium"
+budget_min = 20
+enabled = true
+
+[[roles]]
+name = "cto"
+order = 2
+provider = "zai"
+route = "zai"
+model = "glm-5.3"
+reasoning = "high"
+budget_min = 25
+enabled = true
