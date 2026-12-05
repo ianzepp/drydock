@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -9,9 +10,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/cgi"
 	"net/url"
+	"os"
+	"os/exec"
 	"strings"
+	"sync"
 
+	"github.com/ianzepp/drydock/internal/gitstore"
 	"github.com/ianzepp/drydock/internal/store"
 	sqlite "modernc.org/sqlite"
 )
@@ -20,10 +26,12 @@ type Server struct {
 	store     *store.Store
 	tokenHash [32]byte
 	adminUser string
+	git       *gitstore.Store
+	mu        sync.RWMutex
 }
 
 func New(s *store.Store, token string, adminUser ...string) *Server {
-	srv := &Server{store: s, tokenHash: sha256.Sum256([]byte(token))}
+	srv := &Server{store: s, git: gitstore.New(s.DataDir), tokenHash: sha256.Sum256([]byte(token))}
 	if len(adminUser) > 0 {
 		srv.adminUser = adminUser[0]
 	}
@@ -49,6 +57,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		valid = subtle.ConstantTimeCompare(hash[:], s.tokenHash[:]) == 1
 	}
 	if !valid {
+		if _, password, ok := r.BasicAuth(); ok {
+			hash := sha256.Sum256([]byte(password))
+			valid = subtle.ConstantTimeCompare(hash[:], s.tokenHash[:]) == 1
+		}
+	}
+	if !valid {
+		w.Header().Set("WWW-Authenticate", `Basic realm="DryDock"`)
 		message(w, 401, "Requires authentication")
 		return
 	}
@@ -74,6 +89,67 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.searchIssues(w, r)
 		return
 	}
+	service := ""
+	if len(parts) >= 3 {
+		service = strings.Join(parts[2:], "/")
+	}
+	smartService := (service == "info/refs" && r.Method == http.MethodGet) || ((service == "git-upload-pack" || service == "git-receive-pack") && r.Method == http.MethodPost)
+	if len(parts) >= 3 && strings.HasSuffix(parts[1], ".git") && (parts[0] != "repos" || smartService) {
+		if strings.Contains(lower, "%2f") {
+			message(w, 400, "Invalid repository name")
+			return
+		}
+		if !smartService {
+			message(w, 404, "Not Found")
+			return
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		owner, name := parts[0], strings.TrimSuffix(parts[1], ".git")
+		if !store.ValidName(owner) || !store.ValidName(name) {
+			message(w, 400, "Invalid repository name")
+			return
+		}
+		repo, err := s.store.Repo(r.Context(), owner, name)
+		if err != nil {
+			handleError(w, err)
+			return
+		}
+		// Use the canonical database spelling for case-insensitive lookups.
+		r2 := r.Clone(r.Context())
+		u := *r.URL
+		r2.URL = &u
+		r2.URL.Path = "/" + repo.Owner.Login + "/" + repo.Name + ".git/" + strings.Join(parts[2:], "/")
+		r2.URL.RawPath = ""
+		// CGI requires a known length; git uses chunked requests for large pushes.
+		if r2.ContentLength < 0 {
+			tmp, err := os.CreateTemp("", "drydock-git-*")
+			if err != nil {
+				handleError(w, err)
+				return
+			}
+			defer func() { tmp.Close(); os.Remove(tmp.Name()) }()
+			n, err := io.Copy(tmp, r2.Body)
+			if err != nil {
+				message(w, 400, "Invalid request body")
+				return
+			}
+			if _, err = tmp.Seek(0, io.SeekStart); err != nil {
+				handleError(w, err)
+				return
+			}
+			r2.Body = tmp
+			r2.ContentLength = n
+			r2.TransferEncoding = nil
+		}
+		gitPath, err := exec.LookPath("git")
+		if err != nil {
+			handleError(w, err)
+			return
+		}
+		(&cgi.Handler{Path: gitPath, Args: []string{"http-backend"}, Env: []string{"GIT_PROJECT_ROOT=" + s.git.Root, "GIT_HTTP_EXPORT_ALL=1", "REMOTE_USER=drydock"}}).ServeHTTP(w, r2)
+		return
+	}
 	if len(parts) == 1 && parts[0] == "repos" && r.Method == http.MethodPost {
 		s.create(w, r)
 		return
@@ -86,6 +162,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(parts) >= 4 && (parts[3] == "issues" || parts[3] == "labels") {
 			s.issueRoutes(w, r, owner, name, parts[3:])
+			return
+		}
+		if len(parts) > 3 && (parts[3] == "git" || parts[3] == "branches" || parts[3] == "contents") {
+			if strings.Contains(lower, "%2f") {
+				message(w, 400, "Invalid repository name")
+				return
+			}
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			s.gitAPI(w, r, owner, name, parts[3:])
 			return
 		}
 		if len(parts) == 3 {
@@ -118,6 +204,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	message(w, 404, "Not Found")
 }
 
+var errNameTaken = errors.New("repository path already exists")
+
 type input struct {
 	Owner               string  `json:"owner"`
 	Name                string  `json:"name"`
@@ -140,24 +228,7 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 func validBranch(p *string) bool {
-	if p == nil {
-		return true
-	}
-	name := *p
-	if name == "" || name == "@" || strings.HasPrefix(name, "-") || strings.HasSuffix(name, ".") || strings.Contains(name, "..") || strings.Contains(name, "@{") {
-		return false
-	}
-	for _, r := range name {
-		if r <= ' ' || r == 127 || strings.ContainsRune("~^:?*[\\", r) {
-			return false
-		}
-	}
-	for _, part := range strings.Split(name, "/") {
-		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
-			return false
-		}
-	}
-	return true
+	return p == nil || gitstore.ValidRef(*p)
 }
 
 func (s *Server) create(w http.ResponseWriter, r *http.Request) {
@@ -175,8 +246,18 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	private := in.Private != nil && *in.Private
 	del := in.DeleteBranchOnMerge != nil && *in.DeleteBranchOnMerge
-	repo, err := s.store.CreateRepo(r.Context(), in.Owner, in.Name, private, branch, del)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	initialized := false
+	repo, err := s.store.CreateRepoInitialized(r.Context(), in.Owner, in.Name, private, branch, del, func(repo store.Repo) error {
+		err := s.git.Init(r.Context(), repo.Owner.Login, repo.Name, repo.DefaultBranch)
+		initialized = err == nil
+		return err
+	})
 	if err != nil {
+		if initialized {
+			_ = os.RemoveAll(s.git.Path(in.Owner, in.Name))
+		}
 		handleError(w, err)
 		return
 	}
@@ -204,8 +285,50 @@ func (s *Server) patch(w http.ResponseWriter, r *http.Request, owner, name strin
 		message(w, 422, "Validation Failed")
 		return
 	}
-	repo, err := s.store.UpdateRepo(r.Context(), owner, name, in.Name, in.Private, in.DefaultBranch, in.DeleteBranchOnMerge)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var oldPath, newPath string
+	var previousBranch, headOwner, headRepo string
+	changedHead := false
+	moved := false
+	repo, err := s.store.UpdateRepoPrepared(r.Context(), owner, name, in.Name, in.Private, in.DefaultBranch, in.DeleteBranchOnMerge, func(old, updated store.Repo) error {
+		if old.DefaultBranch != updated.DefaultBranch {
+			if err := s.git.SetHEAD(r.Context(), old.Owner.Login, old.Name, updated.DefaultBranch); err != nil {
+				return err
+			}
+			previousBranch, headOwner, headRepo = old.DefaultBranch, old.Owner.Login, old.Name
+			changedHead = true
+		}
+		if old.Name == updated.Name {
+			return nil
+		}
+		oldPath, newPath = s.git.Path(old.Owner.Login, old.Name), s.git.Path(updated.Owner.Login, updated.Name)
+		// Never overwrite another repository, including a stale on-disk directory.
+		if info, err := os.Stat(newPath); err == nil {
+			oldInfo, oldErr := os.Stat(oldPath)
+			if oldErr != nil || !os.SameFile(info, oldInfo) {
+				return errNameTaken
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Rename(oldPath, newPath); err != nil {
+			return err
+		}
+		moved = true
+		return nil
+	})
 	if err != nil {
+		if moved {
+			_ = os.Rename(newPath, oldPath)
+		}
+		if changedHead {
+			_ = s.git.SetHEAD(context.Background(), headOwner, headRepo, previousBranch)
+		}
+		if errors.Is(err, errNameTaken) {
+			message(w, 422, "Validation Failed")
+			return
+		}
 		handleError(w, err)
 		return
 	}

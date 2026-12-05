@@ -1,0 +1,94 @@
+// Package gitstore manages bare git repositories.
+package gitstore
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/ianzepp/drydock/internal/store"
+)
+
+type Store struct{ Root string }
+
+func New(dir string) *Store {
+	root, err := filepath.Abs(filepath.Join(dir, "repos"))
+	if err != nil {
+		root = filepath.Join(dir, "repos")
+	}
+	return &Store{Root: root}
+}
+func (s *Store) Path(owner, repo string) string { return filepath.Join(s.Root, owner, repo+".git") }
+func (s *Store) Init(ctx context.Context, owner, repo, branch string) error {
+	if !store.ValidName(owner) || !store.ValidName(repo) || !ValidRef(branch) {
+		return errors.New("invalid name or branch")
+	}
+	p := s.Path(owner, repo)
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(p, 0700); err != nil {
+		return err
+	}
+	if err := exec.CommandContext(ctx, "git", "init", "--bare", "--initial-branch="+branch, "--", p).Run(); err != nil {
+		_ = os.RemoveAll(p)
+		return err
+	}
+	return nil
+}
+
+// SetHEAD points the bare repository at its configured default branch.
+func (s *Store) SetHEAD(ctx context.Context, owner, repo, branch string) error {
+	if !ValidRef(branch) {
+		return errors.New("invalid branch")
+	}
+	_, err := s.Run(ctx, owner, repo, "symbolic-ref", "--", "HEAD", "refs/heads/"+branch)
+	return err
+}
+func ValidRef(s string) bool {
+	if s == "" || s == "@" || strings.HasPrefix(s, "-") || strings.HasPrefix(s, "/") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") || strings.Contains(s, "@{") {
+		return false
+	}
+	for _, r := range s {
+		if r <= ' ' || r == 127 || strings.ContainsRune("~^:?*[\\", r) {
+			return false
+		}
+	}
+	for _, p := range strings.Split(s, "/") {
+		if p == "" || strings.HasPrefix(p, ".") || strings.HasSuffix(p, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidRefPrefix accepts partial final components while rejecting invalid complete components.
+func ValidRefPrefix(s string) bool {
+	if s == "" {
+		return true
+	}
+	if strings.HasSuffix(s, "/") {
+		return ValidRef(strings.TrimSuffix(s, "/"))
+	}
+	return ValidRef(s + "x")
+}
+func ValidPath(s string) bool {
+	if s == "" || strings.HasPrefix(s, "/") || strings.Contains(s, "..") || strings.ContainsAny(s, "\x00\\") {
+		return false
+	}
+	for _, p := range strings.Split(s, "/") {
+		if p == "" || p == "." || strings.HasPrefix(p, "-") {
+			return false
+		}
+	}
+	return true
+}
+func (s *Store) Run(ctx context.Context, owner, repo string, args ...string) ([]byte, error) {
+	if !store.ValidName(owner) || !store.ValidName(repo) {
+		return nil, errors.New("invalid name")
+	}
+	return exec.CommandContext(ctx, "git", append([]string{"--git-dir=" + s.Path(owner, repo)}, args...)...).Output()
+}

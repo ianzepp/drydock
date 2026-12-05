@@ -6,12 +6,16 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 
 	_ "modernc.org/sqlite"
 )
 
-type Store struct{ DB *sql.DB }
+type Store struct {
+	DB      *sql.DB
+	DataDir string
+}
 
 // Open configures every connection with foreign keys and a busy timeout.
 func Open(path string) (*Store, error) {
@@ -22,7 +26,7 @@ func Open(path string) (*Store, error) {
 	}
 	// Serialize writers within this process; SQLite's busy timeout handles other processes.
 	db.SetMaxOpenConns(1)
-	s := &Store{DB: db}
+	s := &Store{DB: db, DataDir: filepath.Dir(path)}
 	if err = s.Migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -158,6 +162,50 @@ func (s *Store) Repo(ctx context.Context, owner, name string) (Repo, error) {
 }
 func (s *Store) CreateRepo(ctx context.Context, owner, name string, private bool, branch string, deleteBranch bool) (Repo, error) {
 	return scanRepo(s.DB.QueryRowContext(ctx, `INSERT INTO repos(owner,name,private,default_branch,delete_branch_on_merge) VALUES(?,?,?,?,?) RETURNING id,owner,name,private,default_branch,delete_branch_on_merge`, owner, name, private, branch, deleteBranch))
+}
+
+// CreateRepoInitialized keeps the row invisible until its repository is initialized.
+func (s *Store) CreateRepoInitialized(ctx context.Context, owner, name string, private bool, branch string, deleteBranch bool, init func(Repo) error) (Repo, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Repo{}, err
+	}
+	defer tx.Rollback()
+	r, err := scanRepo(tx.QueryRowContext(ctx, `INSERT INTO repos(owner,name,private,default_branch,delete_branch_on_merge) VALUES(?,?,?,?,?) RETURNING id,owner,name,private,default_branch,delete_branch_on_merge`, owner, name, private, branch, deleteBranch))
+	if err != nil {
+		return Repo{}, err
+	}
+	if err = init(r); err != nil {
+		return Repo{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Repo{}, err
+	}
+	return r, nil
+}
+
+// UpdateRepoPrepared serializes the filesystem preparation with the metadata update.
+func (s *Store) UpdateRepoPrepared(ctx context.Context, owner, name string, newName *string, private *bool, branch *string, deleteBranch *bool, prepare func(Repo, Repo) error) (Repo, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Repo{}, err
+	}
+	defer tx.Rollback()
+	old, err := scanRepo(tx.QueryRowContext(ctx, `SELECT id,owner,name,private,default_branch,delete_branch_on_merge FROM repos WHERE owner=? AND name=?`, owner, name))
+	if err != nil {
+		return Repo{}, err
+	}
+	r, err := scanRepo(tx.QueryRowContext(ctx, `UPDATE repos SET name=COALESCE(?,name), private=COALESCE(?,private), default_branch=COALESCE(?,default_branch), delete_branch_on_merge=COALESCE(?,delete_branch_on_merge) WHERE id=? RETURNING id,owner,name,private,default_branch,delete_branch_on_merge`, newName, private, branch, deleteBranch, old.ID))
+	if err != nil {
+		return Repo{}, err
+	}
+	if err = prepare(old, r); err != nil {
+		return Repo{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Repo{}, err
+	}
+	return r, nil
 }
 func (s *Store) UpdateRepo(ctx context.Context, owner, name string, newName *string, private *bool, branch *string, deleteBranch *bool) (Repo, error) {
 	return scanRepo(s.DB.QueryRowContext(ctx, `UPDATE repos SET name=COALESCE(?,name), private=COALESCE(?,private), default_branch=COALESCE(?,default_branch), delete_branch_on_merge=COALESCE(?,delete_branch_on_merge) WHERE owner=? AND name=? RETURNING id,owner,name,private,default_branch,delete_branch_on_merge`, newName, private, branch, deleteBranch, owner, name))
