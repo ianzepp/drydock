@@ -87,8 +87,20 @@ func ValidPath(s string) bool {
 	return true
 }
 func (s *Store) Run(ctx context.Context, owner, repo string, args ...string) ([]byte, error) {
+	return s.RunInput(ctx, owner, repo, "", nil, args...)
+}
+
+// RunInput runs a git command with optional stdin and additional environment.
+func (s *Store) RunInput(ctx context.Context, owner, repo, stdin string, env []string, args ...string) ([]byte, error) {
 	if !store.ValidName(owner) || !store.ValidName(repo) {
 		return nil, errors.New("invalid name")
 	}
-	return exec.CommandContext(ctx, "git", append([]string{"--git-dir=" + s.Path(owner, repo)}, args...)...).Output()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--git-dir=" + s.Path(owner, repo)}, args...)...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	return cmd.Output()
 }

@@ -164,6 +164,33 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.issueRoutes(w, r, owner, name, parts[3:])
 			return
 		}
+		if len(parts) >= 4 && parts[3] == "pulls" {
+			s.pullRoutes(w, r, owner, name, parts[3:])
+			return
+		}
+		if len(parts) >= 5 && parts[3] == "commits" && len(parts) == 6 {
+			switch parts[5] {
+			case "check-runs":
+				s.checkRunRoutes(w, r, owner, name, parts[4])
+				return
+			case "statuses":
+				if r.Method == http.MethodGet {
+					s.statusesList(w, r, owner, name, parts[4])
+				} else {
+					s.statusRoutes(w, r, owner, name, parts[4])
+				}
+				return
+			case "status":
+				if r.Method == http.MethodGet {
+					s.statusRoutes(w, r, owner, name, parts[4])
+					return
+				}
+			}
+		}
+		if len(parts) == 5 && parts[3] == "check-runs" && r.Method == http.MethodPatch {
+			s.checkRunItem(w, r, owner, name, parts[4])
+			return
+		}
 		if len(parts) > 3 && (parts[3] == "git" || parts[3] == "branches" || parts[3] == "contents") {
 			if strings.Contains(lower, "%2f") {
 				message(w, 400, "Invalid repository name")
