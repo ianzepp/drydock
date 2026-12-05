@@ -108,6 +108,23 @@ func TestGitHTTPAndAPI(t *testing.T) {
 	if err := json.Unmarshal(request("GET", "/repos/alice/project/branches/feature/nested", "", 200), &branch); err != nil || branch.Name != "feature/nested" || branch.Commit.SHA != sha {
 		t.Fatalf("branch: %+v %v", branch, err)
 	}
+	var encodedBranch struct {
+		Name   string `json:"name"`
+		Commit struct {
+			SHA string `json:"sha"`
+		} `json:"commit"`
+	}
+	if err := json.Unmarshal(request("GET", "/repos/alice/project/branches/feature%2Fnested", "", 200), &encodedBranch); err != nil || encodedBranch.Name != "feature/nested" || encodedBranch.Commit.SHA != sha {
+		t.Fatalf("encoded branch: %+v %v", encodedBranch, err)
+	}
+	var encodedRef gitRef
+	if err := json.Unmarshal(request("GET", "/repos/alice/project/git/refs/heads/feature%2Fnested", "", 200), &encodedRef); err != nil || encodedRef.Ref != ref.Ref || encodedRef.Object.SHA != sha {
+		t.Fatalf("encoded ref: %+v %v", encodedRef, err)
+	}
+	var encodedRefs []gitRef
+	if err := json.Unmarshal(request("GET", "/repos/alice/project/git/matching-refs/heads/feature%2Fn", "", 200), &encodedRefs); err != nil || len(encodedRefs) != 1 || encodedRefs[0].Ref != ref.Ref {
+		t.Fatalf("encoded refs: %+v %v", encodedRefs, err)
+	}
 	var file struct {
 		Type, Encoding, Name, Path, SHA, Content string
 		Size                                     int
@@ -147,7 +164,7 @@ func TestGitHTTPAndAPI(t *testing.T) {
 	if err := json.Unmarshal(request("GET", "/repos/alice/project/git/refs/heads/"+url.PathEscape(unicodeBranch), "", 200), &unicodeRef); err != nil || unicodeRef.Ref != "refs/heads/"+unicodeBranch || !strings.HasSuffix(unicodeRef.URL, url.PathEscape(unicodeBranch)) {
 		t.Fatalf("unicode ref: %+v %v", unicodeRef, err)
 	}
-	for _, p := range []string{"/repos/alice/project/contents/a..b", "/repos/alice/project/contents/-option", "/repos/alice/project/contents/a%2Fb", "/repos/alice/project/contents/a%00b", "/repos/alice/project/branches/-bad", "/repos/alice/project/git/refs/heads/a..b", "/repos/alice/project/contents/docs/file.txt?ref=" + url.QueryEscape("--help"), "/repos/alice/project/contents/docs/file.txt?ref=" + url.QueryEscape("../main"), "/repos/alice/project/contents/docs/file.txt?ref=" + url.QueryEscape("main\x00bad"), "/repos/alice/project/git/matching-refs/heads//bad"} {
+	for _, p := range []string{"/repos/alice/project/contents/a..b", "/repos/alice/project/contents/-option", "/repos/alice/project/contents/a%2Fb", "/repos/alice/project/contents/a%00b", "/repos/alice/project/branches/-bad", "/repos/alice/project/branches/feature%2F..%2Fmain", "/repos/alice/project/git/refs/heads/a..b", "/repos/alice/project/git/refs/heads/feature%2F..%2Fmain", "/repos/alice/project/git/matching-refs/heads/feature%2F..%2F", "/repos/alice/project/contents/docs/file.txt?ref=" + url.QueryEscape("--help"), "/repos/alice/project/contents/docs/file.txt?ref=" + url.QueryEscape("../main"), "/repos/alice/project/contents/docs/file.txt?ref=" + url.QueryEscape("main\x00bad"), "/repos/alice/project/git/matching-refs/heads//bad"} {
 		request("GET", p, "", 400)
 	}
 	// Basic and bearer transport authentication and repository isolation.

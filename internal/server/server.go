@@ -240,7 +240,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(parts) > 3 && (parts[3] == "git" || parts[3] == "branches" || parts[3] == "contents") {
-			if strings.Contains(lower, "%2f") {
+			// Branches and refs are ref paths whose slashes may arrive percent-encoded;
+			// the ref validators reject traversal and option injection. Contents stay
+			// segment-based, so an encoded slash there remains ambiguous.
+			if parts[3] == "contents" && strings.Contains(lower, "%2f") {
 				message(w, 400, "Invalid repository name")
 				return
 			}
