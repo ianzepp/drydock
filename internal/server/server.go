@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cgi"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -66,22 +67,38 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		message(w, 401, "Requires authentication")
 		return
 	}
-	escaped := strings.ToLower(r.URL.EscapedPath())
-	if strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%5c") || strings.Contains(escaped, "%00") {
+	escaped := r.URL.EscapedPath()
+	lower := strings.ToLower(escaped)
+	if strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {
 		message(w, 400, "Invalid repository name")
 		return
 	}
-	path := r.URL.Path
-	if strings.HasPrefix(path, "/api/v3/") {
-		path = strings.TrimPrefix(path, "/api/v3")
+	if strings.HasPrefix(escaped, "/api/v3/") {
+		escaped = strings.TrimPrefix(escaped, "/api/v3")
 	}
-	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	parts := strings.Split(strings.TrimPrefix(escaped, "/"), "/")
+	for i := range parts {
+		var err error
+		parts[i], err = url.PathUnescape(parts[i])
+		if err != nil {
+			message(w, 400, "Invalid path")
+			return
+		}
+	}
+	if len(parts) == 2 && parts[0] == "search" && parts[1] == "issues" && r.Method == http.MethodGet {
+		s.searchIssues(w, r)
+		return
+	}
 	service := ""
 	if len(parts) >= 3 {
 		service = strings.Join(parts[2:], "/")
 	}
 	smartService := (service == "info/refs" && r.Method == http.MethodGet) || ((service == "git-upload-pack" || service == "git-receive-pack") && r.Method == http.MethodPost)
 	if len(parts) >= 3 && strings.HasSuffix(parts[1], ".git") && (parts[0] != "repos" || smartService) {
+		if strings.Contains(lower, "%2f") {
+			message(w, 400, "Invalid repository name")
+			return
+		}
 		if !smartService {
 			message(w, 404, "Not Found")
 			return
@@ -143,7 +160,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			message(w, 400, "Invalid repository name")
 			return
 		}
+		if len(parts) >= 4 && (parts[3] == "issues" || parts[3] == "labels") {
+			s.issueRoutes(w, r, owner, name, parts[3:])
+			return
+		}
 		if len(parts) > 3 && (parts[3] == "git" || parts[3] == "branches" || parts[3] == "contents") {
+			if strings.Contains(lower, "%2f") {
+				message(w, 400, "Invalid repository name")
+				return
+			}
 			s.mu.RLock()
 			defer s.mu.RUnlock()
 			s.gitAPI(w, r, owner, name, parts[3:])
