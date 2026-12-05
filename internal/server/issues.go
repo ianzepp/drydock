@@ -399,6 +399,9 @@ func (s *Server) issuesCollection(w http.ResponseWriter, r *http.Request, repo i
 		if e == nil {
 			e = updateRelations(tx, id, repo, in)
 		}
+		if e == nil && in.Labels != nil {
+			e = s.recordLabelEvents(tx, repo, id, false, nil)
+		}
 		if e == nil {
 			e = tx.Commit()
 		}
@@ -410,6 +413,7 @@ func (s *Server) issuesCollection(w http.ResponseWriter, r *http.Request, repo i
 			}
 			return
 		}
+
 		v, e := s.issue(r, id)
 		if e != nil {
 			handleError(w, e)
@@ -509,9 +513,13 @@ func (s *Server) issueItem(w http.ResponseWriter, r *http.Request, id int64) {
 		defer tx.Rollback()
 		var repo int64
 		var old string
+		var oldLabels map[int64]bool
 		_, e = tx.Exec(`UPDATE issues SET title=title WHERE id=?`, id)
 		if e == nil {
 			e = tx.QueryRow(`SELECT repo_id,state FROM issues WHERE id=?`, id).Scan(&repo, &old)
+		}
+		if e == nil {
+			oldLabels, e = labelIDs(tx, id, false)
 		}
 		if e == nil {
 			_, e = tx.Exec(`UPDATE issues SET title=COALESCE(?,title),body=COALESCE(?,body),state=COALESCE(?,state) WHERE id=?`, in.Title, in.Body, in.State, id)
@@ -526,6 +534,9 @@ func (s *Server) issueItem(w http.ResponseWriter, r *http.Request, id int64) {
 		if e == nil {
 			e = updateRelations(tx, id, repo, in)
 		}
+		if e == nil && in.Labels != nil {
+			e = s.recordLabelEvents(tx, repo, id, false, oldLabels)
+		}
 		if e == nil {
 			e = tx.Commit()
 		}
@@ -537,6 +548,7 @@ func (s *Server) issueItem(w http.ResponseWriter, r *http.Request, id int64) {
 			}
 			return
 		}
+
 	} else if r.Method != "GET" {
 		message(w, 404, "Not Found")
 		return
@@ -548,6 +560,7 @@ func (s *Server) issueItem(w http.ResponseWriter, r *http.Request, id int64) {
 	}
 	reply(w, 200, v)
 }
+
 func labels(db *sql.DB, query string, args ...any) ([]label, error) {
 	rows, e := db.Query(query, args...)
 	if e != nil {
@@ -777,6 +790,10 @@ func (s *Server) issueLabels(w http.ResponseWriter, r *http.Request, repo, id in
 		}
 		defer tx.Rollback()
 		_, e = tx.Exec(`UPDATE `+resource+` SET title=title WHERE id=?`, id)
+		oldLabels, oldErr := labelIDs(tx, id, pull)
+		if e == nil {
+			e = oldErr
+		}
 		for _, name := range names {
 			if e != nil {
 				break
@@ -787,12 +804,12 @@ func (s *Server) issueLabels(w http.ResponseWriter, r *http.Request, repo, id in
 				break
 			}
 			_, e = tx.Exec(`INSERT OR IGNORE INTO `+table+` VALUES(?,?)`, id, lid)
-			if e != nil {
-				break
-			}
 		}
 		if e == nil {
 			_, e = tx.Exec(`UPDATE `+details+` SET updated_at=? WHERE `+column+`=?`, now(), id)
+		}
+		if e == nil {
+			e = s.recordLabelEvents(tx, repo, id, pull, oldLabels)
 		}
 		if e == nil {
 			e = tx.Commit()
@@ -805,6 +822,7 @@ func (s *Server) issueLabels(w http.ResponseWriter, r *http.Request, repo, id in
 			}
 			return
 		}
+
 	} else if r.Method != "GET" {
 		message(w, 404, "Not Found")
 		return

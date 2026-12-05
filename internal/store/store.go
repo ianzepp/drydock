@@ -85,6 +85,10 @@ CREATE TABLE IF NOT EXISTS check_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, rep
 CREATE TABLE IF NOT EXISTS commit_statuses (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, sha TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS workflow_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS workflow_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, workflow_run_id INTEGER NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS event_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, kind TEXT NOT NULL, subject_id INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', head_ref TEXT NOT NULL DEFAULT '', head_sha TEXT NOT NULL DEFAULT '', delivered INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS receive_intents (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS observed_pull_heads (pull_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, sha TEXT NOT NULL, PRIMARY KEY(pull_id,sha));
+
 `
 
 func (s *Store) Migrate(ctx context.Context) error {
@@ -127,10 +131,41 @@ func (s *Store) Migrate(ctx context.Context) error {
 		`ALTER TABLE commit_statuses ADD COLUMN creator_login TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE commit_statuses ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE commit_statuses ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE receive_intents ADD COLUMN before_refs TEXT NOT NULL DEFAULT '{}'`,
+		`ALTER TABLE workflow_runs ADD COLUMN event_id INTEGER`,
+		`ALTER TABLE workflow_runs ADD COLUMN workflow_path TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN event TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN branch TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN head_sha TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN conclusion TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN run_number INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE workflow_runs ADD COLUMN run_attempt INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE workflow_runs ADD COLUMN html_url TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN url TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN display_title TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN actor_login TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN inputs TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN log_path TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN check_run_id INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE workflow_runs ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_runs ADD COLUMN started_at TEXT`,
+		`ALTER TABLE workflow_runs ADD COLUMN completed_at TEXT`,
+		`ALTER TABLE workflow_jobs ADD COLUMN head_sha TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_jobs ADD COLUMN conclusion TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_jobs ADD COLUMN log_path TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_jobs ADD COLUMN html_url TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_jobs ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_jobs ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE workflow_jobs ADD COLUMN started_at TEXT`,
+		`ALTER TABLE workflow_jobs ADD COLUMN completed_at TEXT`,
 	} {
 		if _, err = tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 			return err
 		}
+	}
+	if _, err = tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS workflow_event_identity ON workflow_runs(event_id,workflow_path) WHERE event_id IS NOT NULL`); err != nil {
+		return err
 	}
 	// Earlier stores allocated issue and pull IDs independently. Preserve issue IDs
 	// and move colliding pulls before exposing IDs to the graph API.
