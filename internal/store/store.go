@@ -54,6 +54,26 @@ CREATE TABLE IF NOT EXISTS issue_labels (issue_id INTEGER NOT NULL REFERENCES is
 CREATE TABLE IF NOT EXISTS issue_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, body TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS issue_dependencies (issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, depends_on_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, PRIMARY KEY(issue_id,depends_on_id));
 CREATE TABLE IF NOT EXISTS sub_issues (parent_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, child_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, PRIMARY KEY(parent_id,child_id));
+CREATE TABLE IF NOT EXISTS pull_request_labels (pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE, PRIMARY KEY(pull_request_id,label_id));
+CREATE TABLE IF NOT EXISTS pull_request_details (pull_request_id INTEGER PRIMARY KEY REFERENCES pull_requests(id) ON DELETE CASCADE, user_login TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT);
+CREATE TRIGGER IF NOT EXISTS pull_request_details_create AFTER INSERT ON pull_requests BEGIN
+ INSERT INTO pull_request_details(pull_request_id,user_login,created_at,updated_at,closed_at) SELECT NEW.id,owner,strftime('%Y-%m-%dT%H:%M:%SZ','now'),strftime('%Y-%m-%dT%H:%M:%SZ','now'),CASE WHEN NEW.state='closed' THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') END FROM repos WHERE id=NEW.repo_id;
+END;
+CREATE TRIGGER IF NOT EXISTS pull_request_details_update AFTER UPDATE ON pull_requests BEGIN
+ UPDATE pull_request_details SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now'),closed_at=CASE WHEN NEW.state='open' THEN NULL WHEN NEW.state='closed' AND OLD.state!='closed' THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE closed_at END WHERE pull_request_id=NEW.id;
+END;
+INSERT OR IGNORE INTO pull_request_details(pull_request_id,user_login,created_at,updated_at,closed_at) SELECT p.id,r.owner,strftime('%Y-%m-%dT%H:%M:%SZ','now'),strftime('%Y-%m-%dT%H:%M:%SZ','now'),CASE WHEN p.state='closed' THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') END FROM pull_requests p JOIN repos r ON r.id=p.repo_id;
+CREATE TABLE IF NOT EXISTS issue_details (issue_id INTEGER PRIMARY KEY REFERENCES issues(id) ON DELETE CASCADE, state_reason TEXT, user_login TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT);
+CREATE TABLE IF NOT EXISTS issue_assignees (issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, login TEXT NOT NULL, PRIMARY KEY(issue_id,login));
+CREATE TABLE IF NOT EXISTS comment_details (comment_id INTEGER PRIMARY KEY REFERENCES issue_comments(id) ON DELETE CASCADE, user_login TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS issues_details_create AFTER INSERT ON issues BEGIN
+ INSERT INTO issue_details(issue_id,user_login,created_at,updated_at,closed_at) SELECT NEW.id,owner,strftime('%Y-%m-%dT%H:%M:%SZ','now'),strftime('%Y-%m-%dT%H:%M:%SZ','now'),CASE WHEN NEW.state='closed' THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') END FROM repos WHERE id=NEW.repo_id;
+END;
+CREATE TRIGGER IF NOT EXISTS comments_details_create AFTER INSERT ON issue_comments BEGIN
+ INSERT INTO comment_details(comment_id,user_login,created_at,updated_at) SELECT NEW.id,r.owner,strftime('%Y-%m-%dT%H:%M:%SZ','now'),strftime('%Y-%m-%dT%H:%M:%SZ','now') FROM issues i JOIN repos r ON r.id=i.repo_id WHERE i.id=NEW.issue_id;
+END;
+INSERT OR IGNORE INTO issue_details(issue_id,user_login,created_at,updated_at,closed_at) SELECT i.id,r.owner,strftime('%Y-%m-%dT%H:%M:%SZ','now'),strftime('%Y-%m-%dT%H:%M:%SZ','now'),CASE WHEN i.state='closed' THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') END FROM issues i JOIN repos r ON r.id=i.repo_id;
+INSERT OR IGNORE INTO comment_details(comment_id,user_login,created_at,updated_at) SELECT c.id,r.owner,strftime('%Y-%m-%dT%H:%M:%SZ','now'),strftime('%Y-%m-%dT%H:%M:%SZ','now') FROM issue_comments c JOIN issues i ON i.id=c.issue_id JOIN repos r ON r.id=i.repo_id;
 CREATE TABLE IF NOT EXISTS pr_reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, body TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS check_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS commit_statuses (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, sha TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '');
@@ -69,6 +89,47 @@ func (s *Store) Migrate(ctx context.Context) error {
 	defer tx.Rollback()
 	if _, err = tx.ExecContext(ctx, schema); err != nil {
 		return err
+	}
+	// Earlier stores allocated issue and pull IDs independently. Preserve issue IDs
+	// and move colliding pulls before exposing IDs to the graph API.
+	rows, err := tx.QueryContext(ctx, `SELECT p.id FROM pull_requests p JOIN issues i ON i.id=p.id ORDER BY p.id`)
+	if err != nil {
+		return err
+	}
+	var collisions []int64
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			break
+		}
+		collisions = append(collisions, id)
+	}
+	if err == nil {
+		err = rows.Err()
+	}
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if len(collisions) > 0 {
+		if _, err = tx.ExecContext(ctx, `PRAGMA defer_foreign_keys=ON`); err != nil {
+			return err
+		}
+		var next int64
+		if err = tx.QueryRowContext(ctx, `SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='issues'),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='pull_requests'),0))`).Scan(&next); err != nil {
+			return err
+		}
+		for _, old := range collisions {
+			next++
+			for _, q := range []string{`UPDATE pull_requests SET id=? WHERE id=?`, `UPDATE pr_reviews SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_request_details SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_request_labels SET pull_request_id=? WHERE pull_request_id=?`} {
+				if _, err = tx.ExecContext(ctx, q, next, old); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE sqlite_sequence SET seq=? WHERE name='pull_requests'`, next); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -111,7 +172,7 @@ func (s *Store) CreateNumbered(ctx context.Context, repoID int64, kind, title st
 	if kind == "pull_request" {
 		table = "pull_requests"
 	}
-	err = s.DB.QueryRowContext(ctx, `INSERT INTO `+table+`(repo_id,number,title) SELECT id,next_number,? FROM repos WHERE id=? RETURNING id,number`, title, repoID).Scan(&id, &number)
+	err = s.DB.QueryRowContext(ctx, `INSERT INTO `+table+`(id,repo_id,number,title) SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='issues'),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='pull_requests'),0))+1,id,next_number,? FROM repos WHERE id=? RETURNING id,number`, title, repoID).Scan(&id, &number)
 	return
 }
 

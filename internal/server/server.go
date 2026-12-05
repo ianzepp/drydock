@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/ianzepp/drydock/internal/store"
@@ -51,16 +52,28 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		message(w, 401, "Requires authentication")
 		return
 	}
-	escaped := strings.ToLower(r.URL.EscapedPath())
-	if strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%5c") || strings.Contains(escaped, "%00") {
+	escaped := r.URL.EscapedPath()
+	lower := strings.ToLower(escaped)
+	if strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {
 		message(w, 400, "Invalid repository name")
 		return
 	}
-	path := r.URL.Path
-	if strings.HasPrefix(path, "/api/v3/") {
-		path = strings.TrimPrefix(path, "/api/v3")
+	if strings.HasPrefix(escaped, "/api/v3/") {
+		escaped = strings.TrimPrefix(escaped, "/api/v3")
 	}
-	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	parts := strings.Split(strings.TrimPrefix(escaped, "/"), "/")
+	for i := range parts {
+		var err error
+		parts[i], err = url.PathUnescape(parts[i])
+		if err != nil {
+			message(w, 400, "Invalid path")
+			return
+		}
+	}
+	if len(parts) == 2 && parts[0] == "search" && parts[1] == "issues" && r.Method == http.MethodGet {
+		s.searchIssues(w, r)
+		return
+	}
 	if len(parts) == 1 && parts[0] == "repos" && r.Method == http.MethodPost {
 		s.create(w, r)
 		return
@@ -69,6 +82,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		owner, name := parts[1], parts[2]
 		if !store.ValidName(owner) || !store.ValidName(name) {
 			message(w, 400, "Invalid repository name")
+			return
+		}
+		if len(parts) >= 4 && (parts[3] == "issues" || parts[3] == "labels") {
+			s.issueRoutes(w, r, owner, name, parts[3:])
 			return
 		}
 		if len(parts) == 3 {
