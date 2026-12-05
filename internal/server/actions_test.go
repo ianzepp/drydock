@@ -813,3 +813,57 @@ func TestPushDispatchWithoutDispatcherRejectsUnrecordedReceive(t *testing.T) {
 		t.Fatalf("ref advanced without intent: %s", got)
 	}
 }
+
+func TestActionJobCheckRunURLUsesRunCheckRunID(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	if _, err = db.CreateRepo(ctx, "acme", "demo", false, "main", true); err != nil {
+		t.Fatal(err)
+	}
+	var repoID, checkID int64
+	if err = db.DB.QueryRow(`SELECT id FROM repos WHERE owner=? AND name=?`, "acme", "demo").Scan(&repoID); err != nil {
+		t.Fatal(err)
+	}
+	// A spare check run keeps the run's check-run ID different from the job ID,
+	// which is the case that exposes a URL built from the job ID.
+	if _, err = db.DB.Exec(`INSERT INTO check_runs(repo_id,name,status) VALUES(?,?,?)`, repoID, "spare", "completed"); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.DB.QueryRow(`INSERT INTO check_runs(repo_id,name,status) VALUES(?,?,?) RETURNING id`, repoID, "check", "completed").Scan(&checkID); err != nil {
+		t.Fatal(err)
+	}
+	var runID, jobID int64
+	if err = db.DB.QueryRow(`INSERT INTO workflow_runs(repo_id,name,status,check_run_id) VALUES(?,?,?,?) RETURNING id`, repoID, "CI", "completed", checkID).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.DB.QueryRow(`INSERT INTO workflow_jobs(workflow_run_id,name,status) VALUES(?,?,?) RETURNING id`, runID, "check", "completed").Scan(&jobID); err != nil {
+		t.Fatal(err)
+	}
+	if jobID == checkID {
+		t.Fatalf("job ID %d and check-run ID %d must differ for this test", jobID, checkID)
+	}
+	ts := httptest.NewServer(New(db, "secret"))
+	defer ts.Close()
+	data := actionRequest(t, ts.Client(), ts.URL, "GET", "/repos/acme/demo/actions/runs/"+itoa(runID)+"/jobs", "", 200)
+	var jobs struct {
+		TotalCount int64       `json:"total_count"`
+		Jobs       []actionJob `json:"jobs"`
+	}
+	if err := json.Unmarshal(data, &jobs); err != nil {
+		t.Fatal(err)
+	}
+	if jobs.TotalCount != 1 || len(jobs.Jobs) != 1 {
+		t.Fatalf("jobs: %s", data)
+	}
+	root := ts.URL + "/repos/acme/demo"
+	if got, want := jobs.Jobs[0].URL, root+"/actions/jobs/"+itoa(jobID); got != want {
+		t.Fatalf("url = %q, want %q", got, want)
+	}
+	if got, want := jobs.Jobs[0].CheckRunURL, root+"/check-runs/"+itoa(checkID); got != want {
+		t.Fatalf("check_run_url = %q, want %q (job %d, check run %d)", got, want, jobID, checkID)
+	}
+}
