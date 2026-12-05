@@ -98,8 +98,8 @@ func (s *Store) Repo(ctx context.Context, owner, name string) (Repo, error) {
 func (s *Store) CreateRepo(ctx context.Context, owner, name string, private bool, branch string, deleteBranch bool) (Repo, error) {
 	return scanRepo(s.DB.QueryRowContext(ctx, `INSERT INTO repos(owner,name,private,default_branch,delete_branch_on_merge) VALUES(?,?,?,?,?) RETURNING id,owner,name,private,default_branch,delete_branch_on_merge`, owner, name, private, branch, deleteBranch))
 }
-func (s *Store) UpdateRepo(ctx context.Context, owner, name string, private *bool, branch *string, deleteBranch *bool) (Repo, error) {
-	return scanRepo(s.DB.QueryRowContext(ctx, `UPDATE repos SET private=COALESCE(?,private), default_branch=COALESCE(?,default_branch), delete_branch_on_merge=COALESCE(?,delete_branch_on_merge) WHERE owner=? AND name=? RETURNING id,owner,name,private,default_branch,delete_branch_on_merge`, private, branch, deleteBranch, owner, name))
+func (s *Store) UpdateRepo(ctx context.Context, owner, name string, newName *string, private *bool, branch *string, deleteBranch *bool) (Repo, error) {
+	return scanRepo(s.DB.QueryRowContext(ctx, `UPDATE repos SET name=COALESCE(?,name), private=COALESCE(?,private), default_branch=COALESCE(?,default_branch), delete_branch_on_merge=COALESCE(?,delete_branch_on_merge) WHERE owner=? AND name=? RETURNING id,owner,name,private,default_branch,delete_branch_on_merge`, newName, private, branch, deleteBranch, owner, name))
 }
 
 // CreateNumbered atomically allocates a number shared by issues and pull requests.

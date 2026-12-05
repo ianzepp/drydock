@@ -18,7 +18,7 @@ func TestAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	ts := httptest.NewServer(New(db, "secret"))
+	ts := httptest.NewServer(New(db, "secret", "alice"))
 	defer ts.Close()
 	request := func(method, path, body, auth string, want int) map[string]any {
 		t.Helper()
@@ -75,6 +75,14 @@ func TestAPI(t *testing.T) {
 	if r["permission"] != "admin" {
 		t.Fatal(r)
 	}
+	r = request("GET", "/api/v3/repos/acme/demo/collaborators/ALICE/permission", "", "Bearer secret", 200)
+	if r["permission"] != "admin" {
+		t.Fatal(r)
+	}
+	r = request("GET", "/repos/acme/demo/collaborators/mallory/permission", "", "Bearer secret", 200)
+	if r["permission"] != "none" {
+		t.Fatal(r)
+	}
 	request("GET", "/repos/acme/missing/collaborators/alice/permission", "", "Bearer secret", 404)
 	request("PATCH", "/repos/acme/missing", `{}`, "Bearer secret", 404)
 	for _, name := range []string{"..", "a..b", "-bad", "a/b", "a\\b", "a\u0000b"} {
@@ -88,4 +96,46 @@ func TestAPI(t *testing.T) {
 		request("PATCH", "/repos/acme/demo", string(body), "Bearer secret", 422)
 	}
 	request("PATCH", "/repos/acme/demo", `{"default_branch":"feature/one"}`, "Bearer secret", 200)
+	for _, name := range []string{"", "..", "a/b", "a\\b", "-bad", "a\u0000b"} {
+		body, _ := json.Marshal(map[string]string{"name": name})
+		request("PATCH", "/repos/acme/demo", string(body), "Bearer secret", 422)
+	}
+	request("POST", "/repos", `{"owner":"acme","name":"taken"}`, "Bearer secret", 201)
+	request("PATCH", "/repos/acme/demo", `{"name":"TAKEN","private":true}`, "Bearer secret", 422)
+	r = request("GET", "/repos/acme/demo", "", "Bearer secret", 200)
+	if r["private"] != false {
+		t.Fatal(r)
+	}
+	id := r["id"]
+	r = request("PATCH", "/api/v3/repos/acme/demo", `{"name":"renamed"}`, "Bearer secret", 200)
+	if r["name"] != "renamed" || r["full_name"] != "acme/renamed" || r["id"] != id {
+		t.Fatal(r)
+	}
+	request("GET", "/repos/acme/demo", "", "Bearer secret", 404)
+	r = request("GET", "/repos/acme/renamed", "", "Bearer secret", 200)
+	if r["id"] != id {
+		t.Fatal(r)
+	}
+}
+
+func TestPermissionWithoutConfiguredUser(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.CreateRepo(t.Context(), "acme", "demo", false, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/repos/acme/demo/collaborators/alice/permission", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	New(db, "secret").ServeHTTP(w, req)
+	var result map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 200 || result["permission"] != "none" {
+		t.Fatalf("%d %v", w.Code, result)
+	}
 }

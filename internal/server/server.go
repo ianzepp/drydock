@@ -18,10 +18,15 @@ import (
 type Server struct {
 	store     *store.Store
 	tokenHash [32]byte
+	adminUser string
 }
 
-func New(s *store.Store, token string) *Server {
-	return &Server{store: s, tokenHash: sha256.Sum256([]byte(token))}
+func New(s *store.Store, token string, adminUser ...string) *Server {
+	srv := &Server{store: s, tokenHash: sha256.Sum256([]byte(token))}
+	if len(adminUser) > 0 {
+		srv.adminUser = adminUser[0]
+	}
+	return srv
 }
 func reply(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -85,7 +90,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				handleError(w, err)
 				return
 			}
-			reply(w, 200, map[string]string{"permission": "admin"})
+			permission := "none"
+			if s.adminUser != "" && strings.EqualFold(parts[4], s.adminUser) {
+				permission = "admin"
+			}
+			reply(w, 200, map[string]string{"permission": permission})
 			return
 		}
 	}
@@ -165,15 +174,20 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request, owner, name string)
 	reply(w, 200, repo)
 }
 func (s *Server) patch(w http.ResponseWriter, r *http.Request, owner, name string) {
-	var in input
+	var in struct {
+		Name                *string `json:"name"`
+		Private             *bool   `json:"private"`
+		DefaultBranch       *string `json:"default_branch"`
+		DeleteBranchOnMerge *bool   `json:"delete_branch_on_merge"`
+	}
 	if !decode(w, r, &in) {
 		return
 	}
-	if !validBranch(in.DefaultBranch) {
+	if (in.Name != nil && !store.ValidName(*in.Name)) || !validBranch(in.DefaultBranch) {
 		message(w, 422, "Validation Failed")
 		return
 	}
-	repo, err := s.store.UpdateRepo(r.Context(), owner, name, in.Private, in.DefaultBranch, in.DeleteBranchOnMerge)
+	repo, err := s.store.UpdateRepo(r.Context(), owner, name, in.Name, in.Private, in.DefaultBranch, in.DeleteBranchOnMerge)
 	if err != nil {
 		handleError(w, err)
 		return
