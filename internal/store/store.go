@@ -1,0 +1,129 @@
+// Package store provides DryDock's SQLite persistence.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+type Store struct{ DB *sql.DB }
+
+// Open configures every connection with foreign keys and a busy timeout.
+func Open(path string) (*Store, error) {
+	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	// Serialize writers within this process; SQLite's busy timeout handles other processes.
+	db.SetMaxOpenConns(1)
+	s := &Store{DB: db}
+	if err = s.Migrate(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+func (s *Store) Close() error { return s.DB.Close() }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS repos (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL COLLATE NOCASE, name TEXT NOT NULL COLLATE NOCASE, private INTEGER NOT NULL DEFAULT 0, default_branch TEXT NOT NULL DEFAULT 'main', delete_branch_on_merge INTEGER NOT NULL DEFAULT 0, next_number INTEGER NOT NULL DEFAULT 1, UNIQUE(owner,name));
+CREATE TABLE IF NOT EXISTS labels (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, name TEXT NOT NULL, color TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', UNIQUE(repo_id,name));
+CREATE TABLE IF NOT EXISTS issues (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, number INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open', UNIQUE(repo_id,number));
+CREATE TABLE IF NOT EXISTS pull_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, number INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open', UNIQUE(repo_id,number));
+CREATE TRIGGER IF NOT EXISTS issues_number_check BEFORE INSERT ON issues BEGIN
+ SELECT CASE WHEN NEW.number != (SELECT next_number FROM repos WHERE id=NEW.repo_id) THEN RAISE(ABORT, 'invalid issue number') END;
+END;
+CREATE TRIGGER IF NOT EXISTS issues_number_advance AFTER INSERT ON issues BEGIN
+ UPDATE repos SET next_number=next_number+1 WHERE id=NEW.repo_id;
+END;
+CREATE TRIGGER IF NOT EXISTS pulls_number_check BEFORE INSERT ON pull_requests BEGIN
+ SELECT CASE WHEN NEW.number != (SELECT next_number FROM repos WHERE id=NEW.repo_id) THEN RAISE(ABORT, 'invalid pull request number') END;
+END;
+CREATE TRIGGER IF NOT EXISTS pulls_number_advance AFTER INSERT ON pull_requests BEGIN
+ UPDATE repos SET next_number=next_number+1 WHERE id=NEW.repo_id;
+END;
+CREATE TRIGGER IF NOT EXISTS issues_number_immutable BEFORE UPDATE OF repo_id, number ON issues BEGIN SELECT RAISE(ABORT, 'number is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS pulls_number_immutable BEFORE UPDATE OF repo_id, number ON pull_requests BEGIN SELECT RAISE(ABORT, 'number is immutable'); END;
+CREATE TABLE IF NOT EXISTS issue_labels (issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE, PRIMARY KEY(issue_id,label_id));
+CREATE TABLE IF NOT EXISTS issue_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, body TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS issue_dependencies (issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, depends_on_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, PRIMARY KEY(issue_id,depends_on_id));
+CREATE TABLE IF NOT EXISTS sub_issues (parent_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, child_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, PRIMARY KEY(parent_id,child_id));
+CREATE TABLE IF NOT EXISTS pr_reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, body TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS check_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS commit_statuses (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, sha TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS workflow_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS workflow_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, workflow_run_id INTEGER NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '');
+`
+
+func (s *Store) Migrate(ctx context.Context) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type Repo struct {
+	ID                  int64  `json:"id"`
+	Name                string `json:"name"`
+	FullName            string `json:"full_name"`
+	Owner               Owner  `json:"owner"`
+	Private             bool   `json:"private"`
+	DefaultBranch       string `json:"default_branch"`
+	DeleteBranchOnMerge bool   `json:"delete_branch_on_merge"`
+}
+type Owner struct {
+	Login string `json:"login"`
+}
+
+func scanRepo(row *sql.Row) (Repo, error) {
+	var r Repo
+	err := row.Scan(&r.ID, &r.Owner.Login, &r.Name, &r.Private, &r.DefaultBranch, &r.DeleteBranchOnMerge)
+	r.FullName = r.Owner.Login + "/" + r.Name
+	return r, err
+}
+func (s *Store) Repo(ctx context.Context, owner, name string) (Repo, error) {
+	return scanRepo(s.DB.QueryRowContext(ctx, `SELECT id,owner,name,private,default_branch,delete_branch_on_merge FROM repos WHERE owner=? AND name=?`, owner, name))
+}
+func (s *Store) CreateRepo(ctx context.Context, owner, name string, private bool, branch string, deleteBranch bool) (Repo, error) {
+	return scanRepo(s.DB.QueryRowContext(ctx, `INSERT INTO repos(owner,name,private,default_branch,delete_branch_on_merge) VALUES(?,?,?,?,?) RETURNING id,owner,name,private,default_branch,delete_branch_on_merge`, owner, name, private, branch, deleteBranch))
+}
+func (s *Store) UpdateRepo(ctx context.Context, owner, name string, private *bool, branch *string, deleteBranch *bool) (Repo, error) {
+	return scanRepo(s.DB.QueryRowContext(ctx, `UPDATE repos SET private=COALESCE(?,private), default_branch=COALESCE(?,default_branch), delete_branch_on_merge=COALESCE(?,delete_branch_on_merge) WHERE owner=? AND name=? RETURNING id,owner,name,private,default_branch,delete_branch_on_merge`, private, branch, deleteBranch, owner, name))
+}
+
+// CreateNumbered atomically allocates a number shared by issues and pull requests.
+func (s *Store) CreateNumbered(ctx context.Context, repoID int64, kind, title string) (id, number int64, err error) {
+	if kind != "issue" && kind != "pull_request" {
+		return 0, 0, fmt.Errorf("invalid kind")
+	}
+	table := "issues"
+	if kind == "pull_request" {
+		table = "pull_requests"
+	}
+	err = s.DB.QueryRowContext(ctx, `INSERT INTO `+table+`(repo_id,number,title) SELECT id,next_number,? FROM repos WHERE id=? RETURNING id,number`, title, repoID).Scan(&id, &number)
+	return
+}
+
+// ValidName excludes traversal and characters unsafe in repository paths.
+func ValidName(s string) bool {
+	if s == "" || strings.Contains(s, "..") || strings.HasPrefix(s, "-") || s == "." {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
