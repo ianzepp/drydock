@@ -78,6 +78,10 @@ func run(args []string) int {
 			return 1
 		}
 		defer db.Close()
+		if err := gitstore.New(db.DataDir).ProvisionExisting(context.Background(), db); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 		listener, err := net.Listen("tcp", *addr)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)

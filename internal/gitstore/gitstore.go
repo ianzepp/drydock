@@ -4,6 +4,7 @@ package gitstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +39,30 @@ func (s *Store) Init(ctx context.Context, owner, repo, branch string) error {
 		return err
 	}
 	return nil
+}
+
+// ProvisionExisting initializes missing repositories retained in the metadata database.
+// Init uses an exclusive mkdir, so an existing path is never modified.
+func (s *Store) ProvisionExisting(ctx context.Context, db *store.Store) error {
+	rows, err := db.DB.QueryContext(ctx, `SELECT owner, name, default_branch FROM repos`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var owner, name, branch string
+		if err := rows.Scan(&owner, &name, &branch); err != nil {
+			return err
+		}
+		if err := s.Init(ctx, owner, name, branch); err != nil {
+			var pathErr *os.PathError
+			if errors.As(err, &pathErr) && pathErr.Op == "mkdir" && pathErr.Path == s.Path(owner, name) && os.IsExist(err) {
+				continue
+			}
+			return fmt.Errorf("provision repository %s/%s: %w", owner, name, err)
+		}
+	}
+	return rows.Err()
 }
 
 // SetHEAD points the bare repository at its configured default branch.

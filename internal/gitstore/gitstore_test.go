@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ianzepp/drydock/internal/store"
 )
 
 func TestValidationAndInit(t *testing.T) {
@@ -57,5 +59,73 @@ func TestValidationAndInit(t *testing.T) {
 	}
 	if err := s.Init(ctx, "owner", "repo", "main"); err == nil {
 		t.Fatal("reinitialized existing repo")
+	}
+}
+
+func TestProvisionExisting(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "drydock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, r := range []struct{ name, branch string }{{"missing", "release/v1"}, {"existing", "main"}} {
+		if _, err := db.CreateRepo(ctx, "owner", r.name, false, r.branch, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g := New(dir)
+	if err := g.Init(ctx, "owner", "existing", "different"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := g.ProvisionExisting(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{"missing": "ref: refs/heads/release/v1\n", "existing": "ref: refs/heads/different\n"} {
+		head, err := os.ReadFile(filepath.Join(g.Path("owner", name), "HEAD"))
+		if err != nil || string(head) != want {
+			t.Fatalf("%s HEAD: %q %v", name, head, err)
+		}
+	}
+	if _, err := db.CreateRepo(ctx, "bad", "repo", false, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(g.Root, "bad"), []byte("block"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.ProvisionExisting(ctx, db); err == nil {
+		t.Fatal("expected parent path error")
+	}
+}
+
+func TestProvisionExistingInitFailureCanRetry(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "drydock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.CreateRepo(ctx, "owner", "repo", false, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	g := New(dir)
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", t.TempDir())
+	if err := g.ProvisionExisting(ctx, db); err == nil {
+		t.Fatal("expected git initialization to fail")
+	}
+	if _, err := os.Lstat(g.Path("owner", "repo")); !os.IsNotExist(err) {
+		t.Fatalf("failed initialization left a path: %v", err)
+	}
+	t.Setenv("PATH", path)
+	if err := g.ProvisionExisting(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(g.Path("owner", "repo"), "HEAD")); err != nil {
+		t.Fatal(err)
 	}
 }
