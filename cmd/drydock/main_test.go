@@ -50,6 +50,15 @@ func TestServeArguments(t *testing.T) {
 	}
 }
 
+func TestUINoAuthRequiresLoopbackAddress(t *testing.T) {
+	t.Setenv("DRYDOCK_ADMIN_USER", "")
+	for _, addr := range []string{"0.0.0.0:0", "[::1]:0", ":0", "localhost:0"} {
+		if got := run([]string{"serve", "--token", "secret", "--ui-no-auth", "--addr", addr}); got != 2 {
+			t.Fatalf("%s: %d", addr, got)
+		}
+	}
+}
+
 func TestWorkerArgumentValidation(t *testing.T) {
 	t.Setenv("DRYDOCK_ADMIN_USER", "")
 	for _, value := range []string{"0", "-1", "invalid"} {
@@ -165,5 +174,52 @@ func TestServeRecoveredDispatch(t *testing.T) {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		_ = cmd.Wait()
 		t.Fatalf("recovered run=%s/%s runs=%d err=%v log=%s server=%s", status, conclusion, count, err, log, serverOutput.String())
+	}
+}
+
+func TestServeUINoAuth(t *testing.T) {
+	if os.Getenv("DRYDOCK_UI_HELPER") == "1" {
+		os.Exit(run([]string{"serve", "--addr", os.Getenv("TEST_UI_ADDR"), "--data-dir", os.Getenv("TEST_UI_DATA"), "--token", "secret", "--ui-no-auth"}))
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(binary, "-test.run", "^TestServeUINoAuth$")
+	cmd.Env = append(os.Environ(), "DRYDOCK_UI_HELPER=1", "TEST_UI_ADDR="+addr, "TEST_UI_DATA="+t.TempDir(), "DRYDOCK_ADMIN_USER=", "DRYDOCK_SHIPYARD_DIR=")
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Signal(syscall.SIGTERM); _ = cmd.Wait() }()
+	client := &http.Client{Timeout: time.Second}
+	var resp *http.Response
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err = client.Get("http://" + addr + "/ui")
+		if err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("UI status %d", resp.StatusCode)
+	}
+	resp, err = client.Get("http://" + addr + "/repos/acme/demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("API status %d", resp.StatusCode)
 	}
 }

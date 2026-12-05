@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cgi"
 	"net/url"
@@ -20,10 +21,12 @@ import (
 	"github.com/ianzepp/drydock/internal/dispatcher"
 	"github.com/ianzepp/drydock/internal/gitstore"
 	"github.com/ianzepp/drydock/internal/store"
+	"github.com/ianzepp/drydock/internal/webui"
 	sqlite "modernc.org/sqlite"
 )
 
 type Server struct {
+	uiNoAuth   bool
 	store      *store.Store
 	tokenHash  [32]byte
 	adminUser  string
@@ -41,6 +44,10 @@ func New(s *store.Store, token string, adminUser ...string) *Server {
 	}
 	return srv
 }
+
+// SetUINoAuth enables unauthenticated UI requests from 127.0.0.1. The caller
+// must also bind the listener to 127.0.0.1 only. Configure before serving.
+func (s *Server) SetUINoAuth(enabled bool) { s.uiNoAuth = enabled }
 
 // NewWithDispatcher attaches the native Shipyard event dispatcher.
 func NewWithDispatcher(s *store.Store, token string, d *dispatcher.Dispatcher, adminUser ...string) *Server {
@@ -77,9 +84,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			valid = subtle.ConstantTimeCompare(hash[:], s.tokenHash[:]) == 1
 		}
 	}
+	if !valid && s.uiNoAuth && (r.URL.Path == "/" || r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/")) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		requestHost := r.Host
+		if h, _, e := net.SplitHostPort(r.Host); e == nil {
+			requestHost = h
+		}
+		valid = err == nil && host == "127.0.0.1" && (requestHost == "127.0.0.1" || strings.EqualFold(requestHost, "localhost"))
+	}
 	if !valid {
 		w.Header().Set("WWW-Authenticate", `Basic realm="DryDock"`)
 		message(w, 401, "Requires authentication")
+		return
+	}
+	if r.URL.Path == "/" || r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/") {
+		webui.Handler{Store: s.store, Backend: uiBackend{s}}.ServeHTTP(w, r)
 		return
 	}
 	escaped := r.URL.EscapedPath()
