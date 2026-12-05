@@ -28,21 +28,30 @@ func (s *Store) Init(ctx context.Context, owner, repo, branch string) error {
 		return errors.New("invalid name or branch")
 	}
 	p := s.Path(owner, repo)
+	if _, err := os.Lstat(p); err == nil {
+		return &os.PathError{Op: "publish", Path: p, Err: os.ErrExist}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 		return err
 	}
-	if err := os.Mkdir(p, 0700); err != nil {
+	tmp, err := os.MkdirTemp(filepath.Dir(p), ".drydock-init-*")
+	if err != nil {
 		return err
 	}
-	if err := exec.CommandContext(ctx, "git", "init", "--bare", "--initial-branch="+branch, "--", p).Run(); err != nil {
-		_ = os.RemoveAll(p)
+	defer os.RemoveAll(tmp)
+	if err := exec.CommandContext(ctx, "git", "init", "--bare", "--initial-branch="+branch, "--", tmp).Run(); err != nil {
 		return err
+	}
+	if err := renameNoReplace(tmp, p); err != nil {
+		return &os.PathError{Op: "publish", Path: p, Err: err}
 	}
 	return nil
 }
 
 // ProvisionExisting initializes missing repositories retained in the metadata database.
-// Init uses an exclusive mkdir, so an existing path is never modified.
+// Init publishes atomically without replacing an existing path.
 func (s *Store) ProvisionExisting(ctx context.Context, db *store.Store) error {
 	rows, err := db.DB.QueryContext(ctx, `SELECT owner, name, default_branch FROM repos`)
 	if err != nil {
@@ -56,7 +65,7 @@ func (s *Store) ProvisionExisting(ctx context.Context, db *store.Store) error {
 		}
 		if err := s.Init(ctx, owner, name, branch); err != nil {
 			var pathErr *os.PathError
-			if errors.As(err, &pathErr) && pathErr.Op == "mkdir" && pathErr.Path == s.Path(owner, name) && os.IsExist(err) {
+			if errors.As(err, &pathErr) && pathErr.Op == "publish" && pathErr.Path == s.Path(owner, name) && os.IsExist(err) {
 				continue
 			}
 			return fmt.Errorf("provision repository %s/%s: %w", owner, name, err)
