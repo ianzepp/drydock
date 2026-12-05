@@ -1,0 +1,26 @@
+name: PR review
+run-name: "PR review #${{ github.event.pull_request.number }}"
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  pr-review:
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    uses: ianzepp/shipyard/.github/workflows/shipyard-pr-review.yml@main
+    secrets: inherit
+    # If the reusable workflow declares LLM_ENV, replace inherit with:
+    # secrets:
+    #   APP_ID: ${{ secrets.APP_ID }}
+    #   APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}
+    with:
+      pr: ${{ format('{0}', github.event.pull_request.number) }}
+      runs_on: '["self-hosted", "shipyard"]'
+      shipyard_ref: main

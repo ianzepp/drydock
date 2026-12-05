@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+if command -v go >/dev/null 2>&1; then
+  go vet ./...
+  go test -race ./...
+else
+  echo "check-changed: go not found on PATH" >&2
+  exit 1
+fi

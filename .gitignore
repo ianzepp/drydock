@@ -1,0 +1,6 @@
+/drydock
+*.db
+*.db-wal
+*.db-shm
+/tmp/
+.env

@@ -1,0 +1,49 @@
+name: Status Ready
+run-name: "Status Ready #${{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  ready:
+    if: >-
+      github.event_name == 'workflow_dispatch' || (
+        github.event_name == 'issues'
+        && github.event.issue.pull_request == null
+        && github.event.issue.state == 'open'
+        && contains(github.event.issue.labels.*.name, 'status:ready')
+        && (
+          contains(github.event.issue.labels.*.name, 'status:auto')
+          || contains(github.event.issue.labels.*.name, 'priority:p0')
+          || contains(github.event.issue.labels.*.name, 'priority:p1')
+        )
+        && (
+          github.event.label.name == 'status:ready'
+          || github.event.label.name == 'status:auto'
+          || github.event.label.name == 'priority:p0'
+          || github.event.label.name == 'priority:p1'
+        )
+      )
+    uses: ianzepp/shipyard/.github/workflows/shipyard-status-ready.yml@main
+    secrets: inherit
+    # If the reusable workflow declares LLM_ENV, replace inherit with:
+    # secrets:
+    #   APP_ID: ${{ secrets.APP_ID }}
+    #   APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+    #   AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}
+    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}
+    with:
+      issue: ${{ github.event_name == 'issues' && format('{0}', github.event.issue.number) || inputs.issue }}
+      runs_on: '["self-hosted", "shipyard"]'
+      shipyard_ref: main

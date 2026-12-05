@@ -1,0 +1,33 @@
+name: Needs CEO
+run-name: "Needs CEO #${{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number (leave empty for a scheduled report)
+        required: false
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  actions: read
+
+jobs:
+  ceo:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issues' && github.event.label.name == 'needs:ceo' && github.event.issue.pull_request == null && github.event.issue.state == 'open')
+    uses: ianzepp/shipyard/.github/workflows/shipyard-needs-ceo.yml@main
+    secrets: inherit
+    # If the reusable workflow declares LLM_ENV, replace inherit with:
+    # secrets:
+    #   APP_ID: ${{ secrets.APP_ID }}
+    #   APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+    #   AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}
+    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}
+    with:
+      issue: ${{ github.event_name == 'issues' && format('{0}', github.event.issue.number) || inputs.issue }}
+      runs_on: '["self-hosted", "shipyard"]'
+      shipyard_ref: main

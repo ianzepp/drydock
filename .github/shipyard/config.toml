@@ -1,0 +1,8 @@
+# Shipyard configuration for ianzepp/drydock.
+
+[repo]
+archetypes = ["web-api"]
+trusted_bots = ["shipyard-agents[bot]"]
+
+[workflows."needs-ceo.yml"]
+every = "2h"

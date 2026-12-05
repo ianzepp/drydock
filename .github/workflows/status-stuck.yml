@@ -1,0 +1,33 @@
+name: Status Stuck
+run-name: "Status Stuck PR #${{ github.event_name == 'pull_request' && github.event.pull_request.number || inputs.pr }}"
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+
+permissions:
+  checks: read
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  stuck:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.label.name == 'status:stuck' && github.event.pull_request.state == 'open' && github.event.pull_request.head.repo.full_name == github.repository)
+    uses: ianzepp/shipyard/.github/workflows/shipyard-status-stuck.yml@main
+    secrets: inherit
+    # If the reusable workflow declares LLM_ENV, replace inherit with:
+    # secrets:
+    #   APP_ID: ${{ secrets.APP_ID }}
+    #   APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+    #   AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}
+    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}
+    with:
+      pr: ${{ github.event_name == 'pull_request' && format('{0}', github.event.pull_request.number) || inputs.pr }}
+      runs_on: '["self-hosted", "shipyard"]'
+      shipyard_ref: main

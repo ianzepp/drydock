@@ -1,0 +1,30 @@
+name: PR Audit
+run-name: "PR Audit (max ${{ inputs.max_prs || '6' }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_prs:
+        description: Maximum merged PRs to audit
+        required: false
+        default: "6"
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  pr-audit:
+    uses: ianzepp/shipyard/.github/workflows/shipyard-pr-audit.yml@main
+    secrets: inherit
+    # If the reusable workflow declares LLM_ENV, replace inherit with:
+    # secrets:
+    #   APP_ID: ${{ secrets.APP_ID }}
+    #   APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+    #   AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}
+    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}
+    with:
+      max_prs: ${{ inputs.max_prs || '6' }}
+      runs_on: '["self-hosted", "shipyard"]'
+      shipyard_ref: main

@@ -1,0 +1,38 @@
+name: Agent
+run-name: "Agent #${{ inputs.issue }} (agent:${{ inputs.agent }} round ${{ inputs.round }}, ${{ inputs.mode }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue: {description: "Issue number", required: true}
+      agent: {description: "Lane (agent:<lane>)", required: true}
+      round: {description: "Round number", required: false, default: "1"}
+      feedback: {description: "Feedback", required: false, default: ""}
+      branch: {description: "Branch", required: false, default: ""}
+      mode: {description: "implement, fix, merge or part", required: false, default: "implement"}
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+jobs:
+  agent:
+    uses: ianzepp/shipyard/.github/workflows/shipyard-agent.yml@main
+    secrets: inherit
+    # If the reusable workflow declares LLM_ENV, replace inherit with:
+    # secrets:
+    #   APP_ID: ${{ secrets.APP_ID }}
+    #   APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+    #   AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}
+    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}
+    with:
+      issue: ${{ inputs.issue }}
+      agent: ${{ inputs.agent }}
+      round: ${{ inputs.round }}
+      feedback: ${{ inputs.feedback }}
+      branch: ${{ inputs.branch }}
+      mode: ${{ inputs.mode }}
+      runs_on: '["self-hosted", "shipyard"]'
+      shipyard_ref: main
