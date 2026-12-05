@@ -132,9 +132,9 @@ func TestServeRecoveredDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.Close()
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	// Avoid racing a second migration against the server's startup migration.
+	// This connection only observes the recovered run.
+	defer db.Close()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -142,16 +142,14 @@ func TestServeRecoveredDispatch(t *testing.T) {
 	addr := listener.Addr().String()
 	listener.Close()
 	cmd := exec.Command(binary, "-test.run", "^TestServeRecoveredDispatch$")
+	var serverOutput strings.Builder
+	cmd.Stdout = &serverOutput
+	cmd.Stderr = &serverOutput
 	cmd.Env = append(os.Environ(), "DRYDOCK_SERVE_HELPER=serve", "TEST_ADDR="+addr, "TEST_DATA="+dir, "TEST_SHIPYARD="+shipyard, "DRYDOCK_PUBLIC_URL=", "DRYDOCK_ADMIN_USER=")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = cmd.Process.Signal(syscall.SIGTERM); _ = cmd.Wait() }()
-	db, err = store.Open(filepath.Join(dir, "drydock.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
 	deadline := time.Now().Add(15 * time.Second)
 	var status, conclusion string
 	var count int
@@ -164,6 +162,8 @@ func TestServeRecoveredDispatch(t *testing.T) {
 	}
 	if status != "completed" || conclusion != "success" || count != 2 {
 		log, _ := os.ReadFile(filepath.Join(dir, "logs", "run-1.log"))
-		t.Fatalf("recovered run=%s/%s runs=%d err=%v log=%s", status, conclusion, count, err, log)
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Wait()
+		t.Fatalf("recovered run=%s/%s runs=%d err=%v log=%s server=%s", status, conclusion, count, err, log, serverOutput.String())
 	}
 }
