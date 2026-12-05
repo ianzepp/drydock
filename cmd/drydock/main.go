@@ -49,6 +49,7 @@ func run(args []string) int {
 		addr := flags.String("addr", envOr("DRYDOCK_ADDR", "127.0.0.1:8080"), "listen address")
 		dir := flags.String("data-dir", envOr("DRYDOCK_DATA_DIR", "./data"), "data directory")
 		token := flags.String("token", os.Getenv("DRYDOCK_TOKEN"), "API token")
+		uiNoAuth := flags.Bool("ui-no-auth", false, "allow unauthenticated UI access on 127.0.0.1 only")
 		adminUser := flags.String("admin-user", os.Getenv("DRYDOCK_ADMIN_USER"), "administrator username")
 		shipyardDir := flags.String("shipyard-dir", os.Getenv("DRYDOCK_SHIPYARD_DIR"), "Shipyard checkout for native workflow scripts")
 		workers := flags.Int("workers", envInt("DRYDOCK_WORKERS", 4), "native workflow worker slots")
@@ -59,6 +60,13 @@ func run(args []string) int {
 		if flags.NArg() != 0 || *token == "" || (*adminUser != "" && !store.ValidName(*adminUser)) || *workers < 1 {
 			fmt.Fprintln(os.Stderr, "serve requires a token, a valid optional admin user, a positive worker count, and no positional arguments")
 			return 2
+		}
+		if *uiNoAuth {
+			host, _, err := net.SplitHostPort(*addr)
+			if err != nil || host != "127.0.0.1" {
+				fmt.Fprintln(os.Stderr, "--ui-no-auth requires a 127.0.0.1 listen address")
+				return 2
+			}
 		}
 		if err := os.MkdirAll(*dir, 0700); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -91,6 +99,7 @@ func run(args []string) int {
 			defer d.Close()
 			handler = server.NewWithDispatcher(db, *token, d, *adminUser)
 		}
+		handler.SetUINoAuth(*uiNoAuth)
 		httpServer := &http.Server{Addr: *addr, Handler: handler}
 		signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
