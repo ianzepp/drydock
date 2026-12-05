@@ -32,3 +32,20 @@ func TestServeArguments(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestWorkerArgumentValidation(t *testing.T) {
+	t.Setenv("DRYDOCK_ADMIN_USER", "")
+	for _, value := range []string{"0", "-1", "invalid"} {
+		t.Setenv("DRYDOCK_WORKERS", value)
+		if code := run([]string{"serve", "--token", "test"}); code != 2 {
+			t.Fatalf("workers %q: %d", value, code)
+		}
+	}
+	t.Setenv("DRYDOCK_WORKERS", "")
+	if got := envInt("DRYDOCK_WORKERS", 4); got != 4 {
+		t.Fatalf("default: %d", got)
+	}
+	if code := run([]string{"serve", "--token", "test", "--workers", "0"}); code != 2 {
+		t.Fatalf("zero flag: %d", code)
+	}
+}

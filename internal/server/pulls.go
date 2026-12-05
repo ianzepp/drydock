@@ -295,21 +295,30 @@ func (s *Server) createPull(w http.ResponseWriter, r *http.Request, repo store.R
 	if in.Body != nil {
 		body = *in.Body
 	}
-	id, _, err := s.store.CreateNumbered(r.Context(), repo.ID, "pull_request", *in.Title)
+	var id int64
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
 	if err != nil {
 		handleError(w, err)
 		return
 	}
+	defer tx.Rollback()
+	err = tx.QueryRow(`INSERT INTO pull_requests(id,repo_id,number,title) SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='issues'),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='pull_requests'),0))+1,id,next_number,? FROM repos WHERE id=? RETURNING id`, *in.Title, repo.ID).Scan(&id)
+
 	login := s.adminUser
 	if login == "" {
 		login = owner
 	}
-	tx, err := s.store.DB.BeginTx(r.Context(), nil)
 	if err == nil {
 		_, err = tx.Exec(`UPDATE pull_requests SET body=? WHERE id=?`, body, id)
 	}
 	if err == nil {
 		_, err = tx.Exec(`UPDATE pull_request_details SET head_ref=?,head_sha=?,base_ref=?,draft=?,user_login=? WHERE pull_request_id=?`, head, headSHA, base, in.Draft, login, id)
+	}
+	if err == nil {
+		_, err = tx.Exec(`INSERT INTO event_outbox(repo_id,kind,subject_id,head_ref,head_sha) VALUES(?,'pull_open',?,?,?)`, repo.ID, id, head, headSHA)
+		if err == nil {
+			_, err = tx.Exec(`INSERT OR IGNORE INTO observed_pull_heads(pull_id,sha) VALUES(?,?)`, id, headSHA)
+		}
 	}
 	if err == nil {
 		err = tx.Commit()
@@ -324,6 +333,7 @@ func (s *Server) createPull(w http.ResponseWriter, r *http.Request, repo store.R
 		handleError(w, err)
 		return
 	}
+
 	reply(w, 201, v)
 }
 
@@ -355,6 +365,10 @@ func (s *Server) pullItem(w http.ResponseWriter, r *http.Request, repo store.Rep
 		if err == nil && in.Base != nil {
 			_, err = tx.Exec(`UPDATE pull_request_details SET base_ref=? WHERE pull_request_id=?`, *in.Base, v.ID)
 		}
+		var oldLabels map[int64]bool
+		if err == nil && in.Labels != nil {
+			oldLabels, err = labelIDs(tx, v.ID, true)
+		}
 		if err == nil && in.Labels != nil {
 			_, err = tx.Exec(`DELETE FROM pull_request_labels WHERE pull_request_id=?`, v.ID)
 			for _, labelName := range *in.Labels {
@@ -368,6 +382,9 @@ func (s *Server) pullItem(w http.ResponseWriter, r *http.Request, repo store.Rep
 				}
 			}
 		}
+		if err == nil && in.Labels != nil {
+			err = s.recordLabelEvents(tx, repo.ID, v.ID, true, oldLabels)
+		}
 		if err == nil {
 			err = tx.Commit()
 		}
@@ -376,6 +393,7 @@ func (s *Server) pullItem(w http.ResponseWriter, r *http.Request, repo store.Rep
 			handleError(w, err)
 			return
 		}
+
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodPatch {
 		message(w, 404, "Not Found")
