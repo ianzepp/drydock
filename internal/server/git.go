@@ -147,6 +147,10 @@ func (s *Server) gitAPI(w http.ResponseWriter, r *http.Request, owner, name stri
 	for _, ref := range refs {
 		if ref.Ref == full {
 			if r.Method == http.MethodDelete {
+				if ref.Ref == "refs/heads/"+repo.DefaultBranch {
+					message(w, 422, "Reference does not exist")
+					return
+				}
 				if _, err := s.git.Run(r.Context(), owner, name, "update-ref", "-d", "--", ref.Ref, ref.Object.SHA); err != nil {
 					handleError(w, fmt.Errorf("delete ref: %w", err))
 					return
