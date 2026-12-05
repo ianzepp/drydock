@@ -128,6 +128,13 @@ func TestGitHTTPAndAPI(t *testing.T) {
 	request("GET", "/repos/alice/project/contents/missing", "", 404)
 	request("GET", "/repos/alice/project/contents/docs/file.txt?ref=does-not-exist", "", 404)
 	request("GET", "/repos/alice/project/branches/missing", "", 404)
+	if b := request("DELETE", "/repos/alice/project/git/refs/heads/main", "", 422); string(bytes.TrimSpace(b)) != `{"message":"Reference does not exist"}` {
+		t.Fatalf("delete default branch: %s", b)
+	}
+	request("GET", "/repos/alice/project/git/refs/heads/main", "", 200)
+	if head, err := os.ReadFile(filepath.Join(dir, "repos", "alice", "project.git", "HEAD")); err != nil || string(head) != "ref: refs/heads/main\n" {
+		t.Fatalf("HEAD after default deletion: %q %v", head, err)
+	}
 	request("DELETE", "/repos/alice/project/git/refs/heads/feature/nested", "", 204)
 	request("GET", "/repos/alice/project/git/refs/heads/feature/nested", "", 404)
 	git(work, "branch", "feature.test")
@@ -473,6 +480,15 @@ func TestDefaultBranchHEAD(t *testing.T) {
 	git(work, "commit", "-am", "second")
 	git(work, "push", "origin", "next/branch")
 	request("PATCH", "/repos/alice/project", `{"name":"renamed","default_branch":"next/branch"}`, 200)
+	if b := request("DELETE", "/repos/alice/renamed/git/refs/heads/next/branch", "", 422); string(bytes.TrimSpace(b)) != `{"message":"Reference does not exist"}` {
+		t.Fatalf("delete new default branch: %s", b)
+	}
+	request("GET", "/repos/alice/renamed/git/refs/heads/next/branch", "", 200)
+	request("DELETE", "/repos/alice/renamed/git/refs/heads/feature/start", "", 204)
+	request("GET", "/repos/alice/renamed/git/refs/heads/feature/start", "", 404)
+	if head, err := os.ReadFile(filepath.Join(dir, "repos", "alice", "renamed.git", "HEAD")); err != nil || string(head) != "ref: refs/heads/next/branch\n" {
+		t.Fatalf("HEAD after deleting old default: %q %v", head, err)
+	}
 	second := filepath.Join(dir, "second")
 	git(dir, "clone", ts.URL+"/alice/renamed.git", second)
 	if branch := git(second, "symbolic-ref", "--short", "HEAD"); branch != "next/branch" {
