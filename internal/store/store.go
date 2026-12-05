@@ -56,6 +56,7 @@ CREATE TRIGGER IF NOT EXISTS issues_number_immutable BEFORE UPDATE OF repo_id, n
 CREATE TRIGGER IF NOT EXISTS pulls_number_immutable BEFORE UPDATE OF repo_id, number ON pull_requests BEGIN SELECT RAISE(ABORT, 'number is immutable'); END;
 CREATE TABLE IF NOT EXISTS issue_labels (issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE, PRIMARY KEY(issue_id,label_id));
 CREATE TABLE IF NOT EXISTS issue_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, body TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS pull_issue_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, body TEXT NOT NULL DEFAULT '', user_login TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS issue_dependencies (issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, depends_on_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, PRIMARY KEY(issue_id,depends_on_id));
 CREATE TABLE IF NOT EXISTS sub_issues (parent_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, child_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, PRIMARY KEY(parent_id,child_id));
 CREATE TABLE IF NOT EXISTS pull_request_labels (pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE, PRIMARY KEY(pull_request_id,label_id));
@@ -125,7 +126,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		for _, old := range collisions {
 			next++
-			for _, q := range []string{`UPDATE pull_requests SET id=? WHERE id=?`, `UPDATE pr_reviews SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_request_details SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_request_labels SET pull_request_id=? WHERE pull_request_id=?`} {
+			for _, q := range []string{`UPDATE pull_requests SET id=? WHERE id=?`, `UPDATE pr_reviews SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_request_details SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_request_labels SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_issue_comments SET pull_request_id=? WHERE pull_request_id=?`} {
 				if _, err = tx.ExecContext(ctx, q, next, old); err != nil {
 					return err
 				}

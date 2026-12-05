@@ -461,3 +461,55 @@ func TestGraphPaginationAndSummaryTransitions(t *testing.T) {
 		t.Fatal(v)
 	}
 }
+
+func TestPullIssueComments(t *testing.T) {
+	a, db := newIssueAPI(t)
+	base := "/repos/acme/demo"
+	repo, err := db.Repo(t.Context(), "acme", "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = db.CreateNumbered(t.Context(), repo.ID, "pull_request", "pull"); err != nil {
+		t.Fatal(err)
+	}
+	a.call("POST", base+"/issues", `{"title":"issue"}`, 201)
+	issueComment := obj(a.call("POST", base+"/issues/2/comments", `{"body":"issue"}`, 201))
+	c := obj(a.call("POST", base+"/issues/1/comments", `{"body":"first"}`, 201))
+	if c["id"] == issueComment["id"] || c["issue_url"] != a.ts.URL+base+"/issues/1" || obj(c["user"])["login"] != "alice" {
+		t.Fatal(c)
+	}
+	if c["html_url"] != fmt.Sprintf("%s/acme/demo/pull/1#issuecomment-%d", a.ts.URL, int(c["id"].(float64))) {
+		t.Fatal(c)
+	}
+	second := obj(a.call("POST", base+"/issues/1/comments", `{"body":"second"}`, 201))
+	nextIssue := obj(a.call("POST", base+"/issues/2/comments", `{"body":"next issue"}`, 201))
+	if nextIssue["id"] == second["id"] {
+		t.Fatal("comment IDs collide", nextIssue, second)
+	}
+	v, h := a.request("GET", base+"/issues/1/comments?per_page=1", "", "", 200)
+	if len(v.([]any)) != 1 || h.Get("Link") == "" {
+		t.Fatal(v, h)
+	}
+	v, _ = a.request("GET", base+"/issues/1/comments?per_page=1&page=2", "", "", 200)
+	if len(v.([]any)) != 1 || obj(v.([]any)[0])["body"] != "second" {
+		t.Fatal(v)
+	}
+	if obj(a.call("GET", base+"/issues/1", "", 200))["comments"] != float64(2) {
+		t.Fatal("pull comment count")
+	}
+	path := fmt.Sprintf("%s/issues/comments/%d", base, int(c["id"].(float64)))
+	a.call("POST", "/repos", `{"owner":"acme","name":"other"}`, 201)
+	other := fmt.Sprintf("/repos/acme/other/issues/comments/%d", int(c["id"].(float64)))
+	a.call("PATCH", other, `{"body":"bad"}`, 404)
+	a.call("DELETE", other, "", 404)
+	a.call("PATCH", path, `{"body":""}`, 422)
+	if obj(a.call("PATCH", path, `{"body":"updated"}`, 200))["body"] != "updated" {
+		t.Fatal("patch")
+	}
+	a.call("DELETE", path, "", 204)
+	a.call("DELETE", path, "", 404)
+	if obj(a.call("GET", base+"/issues/1", "", 200))["comments"] != float64(1) {
+		t.Fatal("pull comment count after delete")
+	}
+	a.call("GET", base+"/issues/1/comments/extra", "", 404)
+}

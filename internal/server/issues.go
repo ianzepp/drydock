@@ -245,7 +245,7 @@ func (s *Server) issueRoutes(w http.ResponseWriter, r *http.Request, owner, name
 		return
 	}
 	id, e := issueID(db, repo.ID, p[1])
-	if e == sql.ErrNoRows && ((len(p) >= 3 && p[2] == "labels") || (len(p) == 2 && r.Method == "GET")) {
+	if e == sql.ErrNoRows && ((len(p) >= 3 && p[2] == "labels") || (len(p) == 3 && p[2] == "comments") || (len(p) == 2 && r.Method == "GET")) {
 		number, parseErr := strconv.ParseInt(p[1], 10, 64)
 		if parseErr == nil && number > 0 {
 			e = db.QueryRow(`SELECT id FROM pull_requests WHERE repo_id=? AND number=?`, repo.ID, number).Scan(&id)
@@ -259,7 +259,11 @@ func (s *Server) issueRoutes(w http.ResponseWriter, r *http.Request, owner, name
 					reply(w, 200, v)
 					return
 				}
-				s.issueLabels(w, r, repo.ID, id, p[3:], true)
+				if p[2] == "comments" {
+					s.comments(w, r, id, true)
+				} else {
+					s.issueLabels(w, r, repo.ID, id, p[3:], true)
+				}
 				return
 			}
 		}
@@ -275,7 +279,7 @@ func (s *Server) issueRoutes(w http.ResponseWriter, r *http.Request, owner, name
 	switch p[2] {
 	case "comments":
 		if len(p) == 3 {
-			s.comments(w, r, id)
+			s.comments(w, r, id, false)
 			return
 		}
 	case "labels":
@@ -833,7 +837,8 @@ func (s *Server) comment(r *http.Request, id int64) (comment, error) {
 	var c comment
 	var owner, repo string
 	var number int64
-	e := s.store.DB.QueryRow(`SELECT c.id,c.body,COALESCE(d.user_login,''),COALESCE(d.created_at,''),COALESCE(d.updated_at,''),r.owner,r.name,i.number FROM issue_comments c JOIN issues i ON i.id=c.issue_id JOIN repos r ON r.id=i.repo_id LEFT JOIN comment_details d ON d.comment_id=c.id WHERE c.id=?`, id).Scan(&c.ID, &c.Body, &c.User.Login, &c.CreatedAt, &c.UpdatedAt, &owner, &repo, &number)
+	var pull bool
+	e := s.store.DB.QueryRow(`SELECT c.id,c.body,COALESCE(d.user_login,''),COALESCE(d.created_at,''),COALESCE(d.updated_at,''),r.owner,r.name,i.number,0 FROM issue_comments c JOIN issues i ON i.id=c.issue_id JOIN repos r ON r.id=i.repo_id LEFT JOIN comment_details d ON d.comment_id=c.id WHERE c.id=? UNION ALL SELECT c.id,c.body,c.user_login,c.created_at,c.updated_at,r.owner,r.name,p.number,1 FROM pull_issue_comments c JOIN pull_requests p ON p.id=c.pull_request_id JOIN repos r ON r.id=p.repo_id WHERE c.id=?`, id, id).Scan(&c.ID, &c.Body, &c.User.Login, &c.CreatedAt, &c.UpdatedAt, &owner, &repo, &number, &pull)
 	if e != nil {
 		return c, e
 	}
@@ -841,11 +846,15 @@ func (s *Server) comment(r *http.Request, id int64) (comment, error) {
 	issueURLs(&v, r, owner, repo)
 	c.URL = fmt.Sprintf("%s/issues/comments/%d", v.RepositoryURL, id)
 	c.IssueURL = v.URL
+	if pull {
+		_, origin := apiOrigins(r)
+		v.HTMLURL = fmt.Sprintf("%s/%s/%s/pull/%d", origin, url.PathEscape(owner), url.PathEscape(repo), number)
+	}
 	c.HTMLURL = fmt.Sprintf("%s#issuecomment-%d", v.HTMLURL, id)
 	c.AuthorAssociation = "OWNER"
 	return c, e
 }
-func (s *Server) comments(w http.ResponseWriter, r *http.Request, id int64) {
+func (s *Server) comments(w http.ResponseWriter, r *http.Request, id int64, pull bool) {
 	db := s.store.DB
 	if r.Method == "POST" {
 		var in struct {
@@ -865,13 +874,21 @@ func (s *Server) comments(w http.ResponseWriter, r *http.Request, id int64) {
 		}
 		defer tx.Rollback()
 		var cid int64
-		e = tx.QueryRow(`INSERT INTO issue_comments(issue_id,body) VALUES(?,?) RETURNING id`, id, in.Body).Scan(&cid)
 		t := now()
-		if e == nil {
+		if pull {
+			e = tx.QueryRow(`INSERT INTO pull_issue_comments(id,pull_request_id,body,user_login,created_at,updated_at) VALUES((SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='issue_comments'),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='pull_issue_comments'),0))+1),?,?,?,?,?) RETURNING id`, id, in.Body, s.adminUser, t, t).Scan(&cid)
+		} else {
+			e = tx.QueryRow(`INSERT INTO issue_comments(id,issue_id,body) VALUES((SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='issue_comments'),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='pull_issue_comments'),0))+1),?,?) RETURNING id`, id, in.Body).Scan(&cid)
+		}
+		if e == nil && !pull {
 			_, e = tx.Exec(`UPDATE comment_details SET user_login=COALESCE(NULLIF(?,''),user_login),created_at=?,updated_at=? WHERE comment_id=?`, s.adminUser, t, t, cid)
 		}
 		if e == nil {
-			_, e = tx.Exec(`UPDATE issue_details SET updated_at=? WHERE issue_id=?`, t, id)
+			if pull {
+				_, e = tx.Exec(`UPDATE pull_request_details SET updated_at=? WHERE pull_request_id=?`, t, id)
+			} else {
+				_, e = tx.Exec(`UPDATE issue_details SET updated_at=? WHERE issue_id=?`, t, id)
+			}
 		}
 		if e == nil {
 			e = tx.Commit()
@@ -892,7 +909,11 @@ func (s *Server) comments(w http.ResponseWriter, r *http.Request, id int64) {
 		message(w, 404, "Not Found")
 		return
 	}
-	list, e := ids(db, `SELECT id FROM issue_comments WHERE issue_id=? ORDER BY id`, id)
+	query := `SELECT id FROM issue_comments WHERE issue_id=? ORDER BY id`
+	if pull {
+		query = `SELECT id FROM pull_issue_comments WHERE pull_request_id=? ORDER BY id`
+	}
+	list, e := ids(db, query, id)
 	if e != nil {
 		handleError(w, e)
 		return
@@ -916,7 +937,8 @@ func (s *Server) commentByID(w http.ResponseWriter, r *http.Request, repo int64,
 		return
 	}
 	var issueID int64
-	e = db.QueryRow(`SELECT c.issue_id FROM issue_comments c JOIN issues i ON i.id=c.issue_id WHERE c.id=? AND i.repo_id=?`, id, repo).Scan(&issueID)
+	var pull bool
+	e = db.QueryRow(`SELECT c.issue_id,0 FROM issue_comments c JOIN issues i ON i.id=c.issue_id WHERE c.id=? AND i.repo_id=? UNION ALL SELECT c.pull_request_id,1 FROM pull_issue_comments c JOIN pull_requests p ON p.id=c.pull_request_id WHERE c.id=? AND p.repo_id=?`, id, repo, id, repo).Scan(&issueID, &pull)
 	if e != nil {
 		handleError(w, e)
 		return
@@ -929,7 +951,11 @@ func (s *Server) commentByID(w http.ResponseWriter, r *http.Request, repo int64,
 			return
 		}
 		defer tx.Rollback()
-		res, e := tx.Exec(`DELETE FROM issue_comments WHERE id=?`, id)
+		table := "issue_comments"
+		if pull {
+			table = "pull_issue_comments"
+		}
+		res, e := tx.Exec(`DELETE FROM `+table+` WHERE id=?`, id)
 		if e == nil {
 			n, _ := res.RowsAffected()
 			if n == 0 {
@@ -938,7 +964,11 @@ func (s *Server) commentByID(w http.ResponseWriter, r *http.Request, repo int64,
 			}
 		}
 		if e == nil {
-			_, e = tx.Exec(`UPDATE issue_details SET updated_at=? WHERE issue_id=?`, now(), issueID)
+			if pull {
+				_, e = tx.Exec(`UPDATE pull_request_details SET updated_at=? WHERE pull_request_id=?`, now(), issueID)
+			} else {
+				_, e = tx.Exec(`UPDATE issue_details SET updated_at=? WHERE issue_id=?`, now(), issueID)
+			}
 		}
 		if e == nil {
 			e = tx.Commit()
@@ -965,7 +995,11 @@ func (s *Server) commentByID(w http.ResponseWriter, r *http.Request, repo int64,
 			return
 		}
 		defer tx.Rollback()
-		res, e := tx.Exec(`UPDATE issue_comments SET body=? WHERE id=?`, in.Body, id)
+		table := "issue_comments"
+		if pull {
+			table = "pull_issue_comments"
+		}
+		res, e := tx.Exec(`UPDATE `+table+` SET body=? WHERE id=?`, in.Body, id)
 		if e == nil {
 			n, _ := res.RowsAffected()
 			if n == 0 {
@@ -975,10 +1009,18 @@ func (s *Server) commentByID(w http.ResponseWriter, r *http.Request, repo int64,
 		}
 		t := now()
 		if e == nil {
-			_, e = tx.Exec(`INSERT INTO comment_details VALUES(?,?,?,?) ON CONFLICT(comment_id) DO UPDATE SET updated_at=excluded.updated_at`, id, s.adminUser, t, t)
+			if pull {
+				_, e = tx.Exec(`UPDATE pull_issue_comments SET updated_at=? WHERE id=?`, t, id)
+			} else {
+				_, e = tx.Exec(`INSERT INTO comment_details VALUES(?,?,?,?) ON CONFLICT(comment_id) DO UPDATE SET updated_at=excluded.updated_at`, id, s.adminUser, t, t)
+			}
 		}
 		if e == nil {
-			_, e = tx.Exec(`UPDATE issue_details SET updated_at=? WHERE issue_id=?`, t, issueID)
+			if pull {
+				_, e = tx.Exec(`UPDATE pull_request_details SET updated_at=? WHERE pull_request_id=?`, t, issueID)
+			} else {
+				_, e = tx.Exec(`UPDATE issue_details SET updated_at=? WHERE issue_id=?`, t, issueID)
+			}
 		}
 		if e == nil {
 			e = tx.Commit()
@@ -1180,7 +1222,7 @@ type searchPull struct {
 func (s *Server) searchPull(r *http.Request, id int64) (searchPull, error) {
 	var p searchPull
 	var owner, repo string
-	e := s.store.DB.QueryRow(`SELECT p.id,p.number,p.title,p.body,p.state,d.user_login,d.created_at,d.updated_at,d.closed_at,r.owner,r.name FROM pull_requests p JOIN pull_request_details d ON d.pull_request_id=p.id JOIN repos r ON r.id=p.repo_id WHERE p.id=?`, id).Scan(&p.ID, &p.Number, &p.Title, &p.Body, &p.State, &p.User.Login, &p.CreatedAt, &p.UpdatedAt, &p.ClosedAt, &owner, &repo)
+	e := s.store.DB.QueryRow(`SELECT p.id,p.number,p.title,p.body,p.state,d.user_login,d.created_at,d.updated_at,d.closed_at,r.owner,r.name,(SELECT count(*) FROM pull_issue_comments c WHERE c.pull_request_id=p.id) FROM pull_requests p JOIN pull_request_details d ON d.pull_request_id=p.id JOIN repos r ON r.id=p.repo_id WHERE p.id=?`, id).Scan(&p.ID, &p.Number, &p.Title, &p.Body, &p.State, &p.User.Login, &p.CreatedAt, &p.UpdatedAt, &p.ClosedAt, &owner, &repo, &p.Comments)
 	if e != nil {
 		return p, e
 	}
