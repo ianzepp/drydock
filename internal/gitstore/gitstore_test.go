@@ -3,8 +3,14 @@ package gitstore
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/ianzepp/drydock/internal/store"
 )
 
 func TestValidationAndInit(t *testing.T) {
@@ -57,5 +63,181 @@ func TestValidationAndInit(t *testing.T) {
 	}
 	if err := s.Init(ctx, "owner", "repo", "main"); err == nil {
 		t.Fatal("reinitialized existing repo")
+	}
+}
+
+func TestProvisionExisting(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "drydock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, r := range []struct{ name, branch string }{{"missing", "release/v1"}, {"existing", "main"}} {
+		if _, err := db.CreateRepo(ctx, "owner", r.name, false, r.branch, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g := New(dir)
+	if err := g.Init(ctx, "owner", "existing", "different"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := g.ProvisionExisting(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{"missing": "ref: refs/heads/release/v1\n", "existing": "ref: refs/heads/different\n"} {
+		head, err := os.ReadFile(filepath.Join(g.Path("owner", name), "HEAD"))
+		if err != nil || string(head) != want {
+			t.Fatalf("%s HEAD: %q %v", name, head, err)
+		}
+	}
+	if _, err := db.CreateRepo(ctx, "bad", "repo", false, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(g.Root, "bad"), []byte("block"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.ProvisionExisting(ctx, db); err == nil {
+		t.Fatal("expected parent path error")
+	}
+}
+
+func TestProvisionExistingInitFailureCanRetry(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "drydock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.CreateRepo(ctx, "owner", "repo", false, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	g := New(dir)
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", t.TempDir())
+	if err := g.ProvisionExisting(ctx, db); err == nil {
+		t.Fatal("expected git initialization to fail")
+	}
+	if _, err := os.Lstat(g.Path("owner", "repo")); !os.IsNotExist(err) {
+		t.Fatalf("failed initialization left a path: %v", err)
+	}
+	t.Setenv("PATH", path)
+	if err := g.ProvisionExisting(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(g.Path("owner", "repo"), "HEAD")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInterruptedInitIsNotPublished(t *testing.T) {
+	if os.Getenv("DRYDOCK_INIT_HELPER") == "1" {
+		_ = New(os.Getenv("DRYDOCK_INIT_DIR")).Init(context.Background(), "owner", "repo", "main")
+		os.Exit(0)
+	}
+	dir := t.TempDir()
+	bin := t.TempDir()
+	marker := filepath.Join(dir, "started")
+	script := "#!/bin/sh\necho $$ > \"$DRYDOCK_INIT_MARKER\"\nexec /bin/sleep 60\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestInterruptedInitIsNotPublished$")
+	cmd.Env = append(os.Environ(), "DRYDOCK_INIT_HELPER=1", "DRYDOCK_INIT_DIR="+dir, "DRYDOCK_INIT_MARKER="+marker, "PATH="+bin)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	var pidBytes []byte
+	var err error
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		pidBytes, err = os.ReadFile(marker)
+		if err == nil && len(strings.TrimSpace(string(pidBytes))) > 0 {
+			break
+		}
+	}
+	if err != nil || len(strings.TrimSpace(string(pidBytes))) == 0 {
+		t.Fatalf("initialization did not start: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if p, err := os.FindProcess(pid); err == nil {
+			_ = p.Kill()
+		}
+	}()
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	g := New(dir)
+	if _, err := os.Lstat(g.Path("owner", "repo")); !os.IsNotExist(err) {
+		t.Fatalf("interrupted initialization published final path: %v", err)
+	}
+	db, err := store.Open(filepath.Join(dir, "drydock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.CreateRepo(context.Background(), "owner", "repo", false, "release/v1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.ProvisionExisting(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	head, err := os.ReadFile(filepath.Join(g.Path("owner", "repo"), "HEAD"))
+	if err != nil || string(head) != "ref: refs/heads/release/v1\n" {
+		t.Fatalf("HEAD: %q %v", head, err)
+	}
+}
+
+func TestPublishDoesNotReplaceEmptyDirectory(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "destination")
+	if err := os.Mkdir(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dst, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := renameNoReplace(src, dst); !os.IsExist(err) {
+		t.Fatalf("expected existing destination error, got %v", err)
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("source was moved: %v", err)
+	}
+}
+
+func TestInitDoesNotOverwriteConcurrentPath(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	bin := t.TempDir()
+	g := New(dir)
+	script := "#!/bin/sh\n\"$REAL_GIT\" \"$@\" || exit $?\n/bin/mkdir \"$DEST\"\nprintf preserved > \"$DEST/marker\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("REAL_GIT", realGit)
+	t.Setenv("DEST", g.Path("owner", "repo"))
+	if err := g.Init(context.Background(), "owner", "repo", "main"); !os.IsExist(err) {
+		t.Fatalf("expected existing path error, got %v", err)
+	}
+	marker, err := os.ReadFile(filepath.Join(g.Path("owner", "repo"), "marker"))
+	if err != nil || string(marker) != "preserved" {
+		t.Fatalf("marker: %q %v", marker, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(g.Path("owner", "repo")))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("temporary initialization not cleaned up: %v %v", entries, err)
 	}
 }
