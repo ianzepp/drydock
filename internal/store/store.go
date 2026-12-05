@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS issue_dependencies (issue_id INTEGER NOT NULL REFEREN
 CREATE TABLE IF NOT EXISTS sub_issues (parent_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, child_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, PRIMARY KEY(parent_id,child_id));
 CREATE TABLE IF NOT EXISTS pull_request_labels (pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE, PRIMARY KEY(pull_request_id,label_id));
 CREATE TABLE IF NOT EXISTS pull_request_details (pull_request_id INTEGER PRIMARY KEY REFERENCES pull_requests(id) ON DELETE CASCADE, user_login TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT);
+CREATE TABLE IF NOT EXISTS pr_review_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, review_id INTEGER REFERENCES pr_reviews(id) ON DELETE CASCADE, body TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', position INTEGER, line INTEGER, side TEXT NOT NULL DEFAULT '', commit_id TEXT NOT NULL DEFAULT '', user_login TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS pull_request_details_create AFTER INSERT ON pull_requests BEGIN
  INSERT INTO pull_request_details(pull_request_id,user_login,created_at,updated_at,closed_at) SELECT NEW.id,owner,strftime('%Y-%m-%dT%H:%M:%SZ','now'),strftime('%Y-%m-%dT%H:%M:%SZ','now'),CASE WHEN NEW.state='closed' THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') END FROM repos WHERE id=NEW.repo_id;
 END;
@@ -94,6 +95,42 @@ func (s *Store) Migrate(ctx context.Context) error {
 	defer tx.Rollback()
 	if _, err = tx.ExecContext(ctx, schema); err != nil {
 		return err
+	}
+	// Additive columns keep older databases usable without rebuilding tables.
+	for _, stmt := range []string{
+		`ALTER TABLE pull_request_details ADD COLUMN head_ref TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE pull_request_details ADD COLUMN head_sha TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE pull_request_details ADD COLUMN base_ref TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE pull_request_details ADD COLUMN draft INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE pull_request_details ADD COLUMN merged INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE pull_request_details ADD COLUMN merged_at TEXT`,
+		`ALTER TABLE pull_request_details ADD COLUMN merge_commit_sha TEXT`,
+		`ALTER TABLE pr_reviews ADD COLUMN commit_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE pr_reviews ADD COLUMN user_login TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE pr_reviews ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE pr_reviews ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_runs ADD COLUMN head_sha TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_runs ADD COLUMN conclusion TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_runs ADD COLUMN details_url TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_runs ADD COLUMN external_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_runs ADD COLUMN output_title TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_runs ADD COLUMN output_summary TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_runs ADD COLUMN output_text TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_runs ADD COLUMN user_login TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_runs ADD COLUMN started_at TEXT`,
+		`ALTER TABLE check_runs ADD COLUMN completed_at TEXT`,
+		`ALTER TABLE check_runs ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE check_runs ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE commit_statuses ADD COLUMN context TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE commit_statuses ADD COLUMN description TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE commit_statuses ADD COLUMN target_url TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE commit_statuses ADD COLUMN creator_login TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE commit_statuses ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE commit_statuses ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err = tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return err
+		}
 	}
 	// Earlier stores allocated issue and pull IDs independently. Preserve issue IDs
 	// and move colliding pulls before exposing IDs to the graph API.
