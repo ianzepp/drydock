@@ -324,6 +324,7 @@ func (s *Server) createPull(w http.ResponseWriter, r *http.Request, repo store.R
 		handleError(w, err)
 		return
 	}
+	s.dispatchPullOpened(r.Context(), repo, v.Number, v.Head.Ref, v.Head.SHA)
 	reply(w, 201, v)
 }
 
@@ -375,6 +376,9 @@ func (s *Server) pullItem(w http.ResponseWriter, r *http.Request, repo store.Rep
 			tx.Rollback()
 			handleError(w, err)
 			return
+		}
+		if in.Labels != nil {
+			s.dispatchPullLabels(r.Context(), repo.ID, v.ID, newLabels(v.Labels, *in.Labels))
 		}
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodPatch {

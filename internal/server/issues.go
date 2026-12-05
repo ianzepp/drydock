@@ -410,6 +410,9 @@ func (s *Server) issuesCollection(w http.ResponseWriter, r *http.Request, repo i
 			}
 			return
 		}
+		if in.Labels != nil {
+			s.dispatchIssueLabels(r.Context(), repo, id, *in.Labels)
+		}
 		v, e := s.issue(r, id)
 		if e != nil {
 			handleError(w, e)
@@ -536,6 +539,9 @@ func (s *Server) issueItem(w http.ResponseWriter, r *http.Request, id int64) {
 				handleError(w, e)
 			}
 			return
+		}
+		if in.Labels != nil {
+			s.dispatchIssueLabels(r.Context(), repo, id, *in.Labels)
 		}
 	} else if r.Method != "GET" {
 		message(w, 404, "Not Found")
@@ -777,6 +783,7 @@ func (s *Server) issueLabels(w http.ResponseWriter, r *http.Request, repo, id in
 		}
 		defer tx.Rollback()
 		_, e = tx.Exec(`UPDATE `+resource+` SET title=title WHERE id=?`, id)
+		added := []string{}
 		for _, name := range names {
 			if e != nil {
 				break
@@ -786,9 +793,13 @@ func (s *Server) issueLabels(w http.ResponseWriter, r *http.Request, repo, id in
 			if e != nil {
 				break
 			}
-			_, e = tx.Exec(`INSERT OR IGNORE INTO `+table+` VALUES(?,?)`, id, lid)
+			var result sql.Result
+			result, e = tx.Exec(`INSERT OR IGNORE INTO `+table+` VALUES(?,?)`, id, lid)
 			if e != nil {
 				break
+			}
+			if n, _ := result.RowsAffected(); n > 0 {
+				added = append(added, name)
 			}
 		}
 		if e == nil {
@@ -804,6 +815,11 @@ func (s *Server) issueLabels(w http.ResponseWriter, r *http.Request, repo, id in
 				handleError(w, e)
 			}
 			return
+		}
+		if pull {
+			s.dispatchPullLabels(r.Context(), repo, id, added)
+		} else {
+			s.dispatchIssueLabels(r.Context(), repo, id, added)
 		}
 	} else if r.Method != "GET" {
 		message(w, 404, "Not Found")

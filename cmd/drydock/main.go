@@ -6,7 +6,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"time"
 
+	"github.com/ianzepp/drydock/internal/dispatcher"
+	"github.com/ianzepp/drydock/internal/gitstore"
 	"github.com/ianzepp/drydock/internal/server"
 	"github.com/ianzepp/drydock/internal/store"
 )
@@ -19,6 +23,14 @@ func envOr(key, fallback string) string {
 	}
 	return fallback
 }
+
+func envInt(key string, fallback int) int {
+	value, err := strconv.Atoi(os.Getenv(key))
+	if err != nil || value < 1 {
+		return fallback
+	}
+	return value
+}
 func run(args []string) int {
 	if len(args) > 0 && (args[0] == "--version" || args[0] == "-v" || args[0] == "version") {
 		fmt.Printf("drydock %s\n", version)
@@ -30,11 +42,14 @@ func run(args []string) int {
 		dir := flags.String("data-dir", envOr("DRYDOCK_DATA_DIR", "./data"), "data directory")
 		token := flags.String("token", os.Getenv("DRYDOCK_TOKEN"), "API token")
 		adminUser := flags.String("admin-user", os.Getenv("DRYDOCK_ADMIN_USER"), "administrator username")
+		shipyardDir := flags.String("shipyard-dir", os.Getenv("DRYDOCK_SHIPYARD_DIR"), "Shipyard checkout for native workflow scripts")
+		workers := flags.Int("workers", envInt("DRYDOCK_WORKERS", 4), "native workflow worker slots")
+		publicURL := flags.String("public-url", os.Getenv("DRYDOCK_PUBLIC_URL"), "public base URL recorded on workflow runs")
 		if err := flags.Parse(args[1:]); err != nil {
 			return 2
 		}
-		if flags.NArg() != 0 || *token == "" || (*adminUser != "" && !store.ValidName(*adminUser)) {
-			fmt.Fprintln(os.Stderr, "serve requires a token, a valid optional admin user, and no positional arguments")
+		if flags.NArg() != 0 || *token == "" || (*adminUser != "" && !store.ValidName(*adminUser)) || *workers < 1 {
+			fmt.Fprintln(os.Stderr, "serve requires a token, a valid optional admin user, a positive worker count, and no positional arguments")
 			return 2
 		}
 		if err := os.MkdirAll(*dir, 0700); err != nil {
@@ -47,7 +62,21 @@ func run(args []string) int {
 			return 1
 		}
 		defer db.Close()
-		if err := http.ListenAndServe(*addr, server.New(db, *token, *adminUser)); err != nil {
+		handler := server.New(db, *token, *adminUser)
+		if *shipyardDir != "" {
+			baseURL := *publicURL
+			if baseURL == "" {
+				baseURL = "http://" + *addr
+			}
+			d := dispatcher.New(dispatcher.Config{
+				Store: db, Git: gitstore.New(db.DataDir), DataDir: db.DataDir,
+				ShipyardDir: *shipyardDir, APIURL: baseURL, APIToken: *token,
+				Workers: *workers, Timeout: 30 * time.Minute,
+			})
+			defer d.Close()
+			handler = server.NewWithDispatcher(db, *token, d, *adminUser)
+		}
+		if err := http.ListenAndServe(*addr, handler); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}

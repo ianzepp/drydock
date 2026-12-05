@@ -17,17 +17,19 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ianzepp/drydock/internal/dispatcher"
 	"github.com/ianzepp/drydock/internal/gitstore"
 	"github.com/ianzepp/drydock/internal/store"
 	sqlite "modernc.org/sqlite"
 )
 
 type Server struct {
-	store     *store.Store
-	tokenHash [32]byte
-	adminUser string
-	git       *gitstore.Store
-	mu        sync.RWMutex
+	store      *store.Store
+	tokenHash  [32]byte
+	adminUser  string
+	git        *gitstore.Store
+	dispatcher *dispatcher.Dispatcher
+	mu         sync.RWMutex
 }
 
 func New(s *store.Store, token string, adminUser ...string) *Server {
@@ -37,6 +39,16 @@ func New(s *store.Store, token string, adminUser ...string) *Server {
 	}
 	return srv
 }
+
+// NewWithDispatcher attaches the native Shipyard event dispatcher.
+func NewWithDispatcher(s *store.Store, token string, d *dispatcher.Dispatcher, adminUser ...string) *Server {
+	srv := New(s, token, adminUser...)
+	srv.dispatcher = d
+	return srv
+}
+
+// SetDispatcher attaches or replaces the native Shipyard event dispatcher.
+func (s *Server) SetDispatcher(d *dispatcher.Dispatcher) { s.dispatcher = d }
 func reply(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -147,7 +159,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			handleError(w, err)
 			return
 		}
-		(&cgi.Handler{Path: gitPath, Args: []string{"http-backend"}, Env: []string{"GIT_PROJECT_ROOT=" + s.git.Root, "GIT_HTTP_EXPORT_ALL=1", "REMOTE_USER=drydock"}}).ServeHTTP(w, r2)
+		handler := &cgi.Handler{Path: gitPath, Args: []string{"http-backend"}, Env: []string{"GIT_PROJECT_ROOT=" + s.git.Root, "GIT_HTTP_EXPORT_ALL=1", "REMOTE_USER=drydock"}}
+		if service != "git-receive-pack" || s.dispatcher == nil {
+			handler.ServeHTTP(w, r2)
+			return
+		}
+		before := s.branchSHAs(r.Context(), owner, name)
+		recorder := &statusRecorder{ResponseWriter: w}
+		handler.ServeHTTP(recorder, r2)
+		if recorder.status != 0 && recorder.status < 300 {
+			repo, repoErr := s.store.Repo(r.Context(), owner, name)
+			if repoErr == nil {
+				for branch, sha := range s.branchSHAs(context.WithoutCancel(r.Context()), owner, name) {
+					if before[branch] != sha {
+						s.dispatchBranchPush(context.WithoutCancel(r.Context()), repo, branch, sha)
+					}
+				}
+			}
+		}
 		return
 	}
 	if len(parts) == 1 && parts[0] == "repos" && r.Method == http.MethodPost {
@@ -166,6 +195,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(parts) >= 4 && parts[3] == "pulls" {
 			s.pullRoutes(w, r, owner, name, parts[3:])
+			return
+		}
+		if len(parts) >= 4 && parts[3] == "actions" {
+			s.actionRoutes(w, r, owner, name, parts[3:])
 			return
 		}
 		if len(parts) >= 5 && parts[3] == "commits" && len(parts) == 6 {
@@ -229,6 +262,42 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	message(w, 404, "Not Found")
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusRecorder) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusRecorder) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+// branchSHAs snapshots refs before and after a receive-pack request so only
+// the branches that actually moved trigger a push event.
+func (s *Server) branchSHAs(ctx context.Context, owner, name string) map[string]string {
+	out := map[string]string{}
+	refs, err := s.git.Run(ctx, owner, name, "for-each-ref", "--format=%(refname:short)%00%(objectname)", "--", "refs/heads/")
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(string(refs), "\n"), "\n") {
+		fields := strings.SplitN(line, "\x00", 2)
+		if len(fields) == 2 && fields[0] != "" {
+			out[fields[0]] = fields[1]
+		}
+	}
+	return out
 }
 
 var errNameTaken = errors.New("repository path already exists")
