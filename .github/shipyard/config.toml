@@ -8,4 +8,4 @@ trusted_bots = ["shipyard-agents[bot]"]
 every = "24h"
 
 [workflows."needs-cto.yml"]
-every = "4h"
+every = "24h"
