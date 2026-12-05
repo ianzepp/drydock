@@ -281,6 +281,14 @@ func TestPullRequestLifecycle(t *testing.T) {
 		t.Fatalf("issue not closed: %+v", closed)
 	}
 	f.request("GET", "/repos/acme/demo/branches/feature", "", 404)
+	// Recreating the deleted branch must not change the merged review snapshot.
+	testGit(t, f.bare, "update-ref", "refs/heads/feature", f.conf)
+	if err := json.Unmarshal(f.request("GET", "/repos/acme/demo/pulls/2", "", 200), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Head.SHA != f.feat {
+		t.Fatalf("merged head changed: %s, want %s", got.Head.SHA, f.feat)
+	}
 	var mergedFiles []pullFile
 	if err := json.Unmarshal(f.request("GET", "/repos/acme/demo/pulls/2/files", "", 200), &mergedFiles); err != nil {
 		t.Fatal(err)
@@ -391,5 +399,60 @@ func TestMergeStaysConsistentWhenDatabaseFails(t *testing.T) {
 	f.request("PUT", "/repos/acme/demo/pulls/1/merge", `{"merge_method":"squash"}`, 200)
 	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got == mainBefore {
 		t.Fatal("retry did not advance base")
+	}
+}
+
+func TestMergeCanceledAfterRefTransaction(t *testing.T) {
+	f := newPullFixture(t)
+	f.request("POST", "/repos/acme/demo/pulls", `{"title":"Feature","head":"feature","base":"main"}`, 201)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "committed")
+	// Run the real transaction, then remain alive until the request is canceled.
+	script := "#!/bin/sh\ncase \" $* \" in\n  *' update-ref --stdin '*)\n    " + strconv.Quote(realGit) + " \"$@\" || exit $?\n    : > " + strconv.Quote(marker) + "\n    exec sleep 30;;\nesac\nexec " + strconv.Quote(realGit) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPut, "/repos/acme/demo/pulls/1/merge", strings.NewReader(`{"merge_method":"squash"}`)).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer secret")
+	done := make(chan struct{})
+	go func() { New(f.db, "secret", "alice").ServeHTTP(httptest.NewRecorder(), req); close(done) }()
+	deadline := time.After(10 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatal("merge exited before ref transaction")
+		case <-deadline:
+			t.Fatal("timed out waiting for ref transaction")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got == f.main {
+		t.Fatal("transaction did not advance base")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("merge did not stop")
+	}
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got != f.main {
+		t.Fatalf("base not rewound: %s", got)
+	}
+	var pr pullRequest
+	if err := json.Unmarshal(f.request("GET", "/repos/acme/demo/pulls/1", "", 200), &pr); err != nil {
+		t.Fatal(err)
+	}
+	if pr.Merged || pr.State != "open" {
+		t.Fatalf("pull mutated: %+v", pr)
 	}
 }
