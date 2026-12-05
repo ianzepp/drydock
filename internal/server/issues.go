@@ -245,12 +245,16 @@ func (s *Server) issueRoutes(w http.ResponseWriter, r *http.Request, owner, name
 		return
 	}
 	id, e := issueID(db, repo.ID, p[1])
-	if e == sql.ErrNoRows && ((len(p) >= 3 && p[2] == "labels") || (len(p) == 3 && p[2] == "comments") || (len(p) == 2 && r.Method == "GET")) {
+	if e == sql.ErrNoRows && ((len(p) >= 3 && p[2] == "labels") || (len(p) == 3 && p[2] == "comments") || (len(p) == 2 && (r.Method == "GET" || r.Method == "PATCH"))) {
 		number, parseErr := strconv.ParseInt(p[1], 10, 64)
 		if parseErr == nil && number > 0 {
 			e = db.QueryRow(`SELECT id FROM pull_requests WHERE repo_id=? AND number=?`, repo.ID, number).Scan(&id)
 			if e == nil {
 				if len(p) == 2 {
+					if r.Method == "PATCH" {
+						s.pullIssuePatch(w, r, repo.ID, id)
+						return
+					}
 					v, err := s.searchPull(r, id)
 					if err != nil {
 						handleError(w, err)
@@ -556,6 +560,84 @@ func (s *Server) issueItem(w http.ResponseWriter, r *http.Request, id int64) {
 	v, e := s.issue(r, id)
 	if e != nil {
 		handleError(w, e)
+		return
+	}
+	reply(w, 200, v)
+}
+
+func (s *Server) pullIssuePatch(w http.ResponseWriter, r *http.Request, repo, id int64) {
+	var in issueInput
+	if !decode(w, r, &in) {
+		return
+	}
+	if !validIssue(in) {
+		message(w, 422, "Validation Failed")
+		return
+	}
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	defer tx.Rollback()
+	var old string
+	// Acquire the write lock before reading state or relations.
+	_, err = tx.Exec(`UPDATE pull_requests SET title=title WHERE id=? AND repo_id=?`, id, repo)
+	if err == nil {
+		err = tx.QueryRow(`SELECT state FROM pull_requests WHERE id=? AND repo_id=?`, id, repo).Scan(&old)
+	}
+	var oldLabels map[int64]bool
+	if err == nil && in.Labels != nil {
+		oldLabels, err = labelIDs(tx, id, true)
+	}
+	if err == nil {
+		_, err = tx.Exec(`UPDATE pull_requests SET title=COALESCE(?,title),body=COALESCE(?,body),state=COALESCE(?,state) WHERE id=? AND repo_id=?`, in.Title, in.Body, in.State, id, repo)
+	}
+	if err == nil {
+		_, err = tx.Exec(`INSERT OR IGNORE INTO pull_issue_details(pull_request_id) VALUES(?)`, id)
+	}
+	if err == nil {
+		_, err = tx.Exec(`UPDATE pull_issue_details SET state_reason=CASE WHEN ? THEN ? WHEN ?='closed' AND ?!='closed' THEN 'completed' WHEN ?='open' AND ?!='open' THEN 'reopened' ELSE state_reason END WHERE pull_request_id=?`, in.StateReason.Set, in.StateReason.Value, in.State, old, in.State, old, id)
+	}
+	if err == nil && in.Labels != nil {
+		_, err = tx.Exec(`DELETE FROM pull_request_labels WHERE pull_request_id=?`, id)
+		for _, name := range *in.Labels {
+			if err != nil {
+				break
+			}
+			var labelID int64
+			err = tx.QueryRow(`SELECT id FROM labels WHERE repo_id=? AND name=? COLLATE NOCASE`, repo, name).Scan(&labelID)
+			if err == nil {
+				_, err = tx.Exec(`INSERT OR IGNORE INTO pull_request_labels VALUES(?,?)`, id, labelID)
+			}
+		}
+		if err == nil {
+			err = s.recordLabelEvents(tx, repo, id, true, oldLabels)
+		}
+	}
+	if err == nil && in.Assignees != nil {
+		_, err = tx.Exec(`DELETE FROM pull_issue_assignees WHERE pull_request_id=?`, id)
+		for _, login := range *in.Assignees {
+			if err != nil {
+				break
+			}
+			_, err = tx.Exec(`INSERT OR IGNORE INTO pull_issue_assignees VALUES(?,?)`, id, login)
+		}
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		if err == sql.ErrNoRows {
+			message(w, 422, "Validation Failed")
+		} else {
+			handleError(w, err)
+		}
+		return
+	}
+	v, err := s.searchPull(r, id)
+	if err != nil {
+		handleError(w, err)
 		return
 	}
 	reply(w, 200, v)
@@ -1245,7 +1327,35 @@ func (s *Server) searchPull(r *http.Request, id int64) (searchPull, error) {
 		return p, e
 	}
 	p.Labels, e = labels(s.store.DB, `SELECT l.id,l.name,l.color,l.description FROM labels l JOIN pull_request_labels pl ON pl.label_id=l.id WHERE pl.pull_request_id=? ORDER BY l.id`, id)
+	if e != nil {
+		return p, e
+	}
+	e = s.store.DB.QueryRow(`SELECT state_reason FROM pull_issue_details WHERE pull_request_id=?`, id).Scan(&p.StateReason)
+	if e != nil && e != sql.ErrNoRows {
+		return p, e
+	}
 	p.Assignees = []user{}
+	rows, e := s.store.DB.Query(`SELECT login FROM pull_issue_assignees WHERE pull_request_id=? ORDER BY login`, id)
+	if e != nil {
+		return p, e
+	}
+	for rows.Next() {
+		var u user
+		if e = rows.Scan(&u.Login); e != nil {
+			break
+		}
+		p.Assignees = append(p.Assignees, u)
+	}
+	if e == nil {
+		e = rows.Err()
+	}
+	rows.Close()
+	if e != nil {
+		return p, e
+	}
+	if len(p.Assignees) > 0 {
+		p.Assignee = &p.Assignees[0]
+	}
 	p.AuthorAssociation = "OWNER"
 	p.Dependencies = map[string]int{"blocked_by": 0, "total_blocked_by": 0, "blocking": 0, "total_blocking": 0}
 	p.SubIssues = map[string]int{"total": 0, "completed": 0, "percent_completed": 0}

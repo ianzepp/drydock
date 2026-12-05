@@ -513,3 +513,54 @@ func TestPullIssueComments(t *testing.T) {
 	}
 	a.call("GET", base+"/issues/1/comments/extra", "", 404)
 }
+
+func TestPatchPullThroughIssues(t *testing.T) {
+	a, db := newIssueAPI(t)
+	base := "/repos/acme/demo"
+	a.call("POST", "/repos", `{"owner":"acme","name":"other"}`, 201)
+	repo, err := db.Repo(t.Context(), "acme", "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := db.Repo(t.Context(), "acme", "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = db.CreateNumbered(t.Context(), repo.ID, "pull_request", "original"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = db.CreateNumbered(t.Context(), other.ID, "pull_request", "other pull"); err != nil {
+		t.Fatal(err)
+	}
+	a.call("POST", base+"/labels", `{"name":"bug"}`, 201)
+	a.call("POST", "/repos/acme/other/labels", `{"name":"foreign"}`, 201)
+	path := base + "/issues/1"
+	v := obj(a.call("PATCH", path, `{"title":"changed","body":"text","state":"closed","state_reason":"not_planned","labels":["BUG"],"assignees":["bob","alice","bob"]}`, 200))
+	if v["title"] != "changed" || v["body"] != "text" || v["state"] != "closed" || v["state_reason"] != "not_planned" || v["closed_at"] == nil || v["pull_request"] == nil || len(v["labels"].([]any)) != 1 || len(v["assignees"].([]any)) != 2 || obj(v["assignee"])["login"] != "alice" {
+		t.Fatal(v)
+	}
+	v = obj(a.call("GET", path, "", 200))
+	if v["title"] != "changed" || v["state_reason"] != "not_planned" || len(v["assignees"].([]any)) != 2 || len(v["labels"].([]any)) != 1 {
+		t.Fatal(v)
+	}
+	a.call("PATCH", path, `{"title":"rollback","labels":["foreign"],"assignees":[]}`, 422)
+	a.call("PATCH", path, `{"title":" "}`, 422)
+	a.call("PATCH", path, `{"state":"invalid"}`, 422)
+	v = obj(a.call("GET", path, "", 200))
+	if v["title"] != "changed" || len(v["labels"].([]any)) != 1 || len(v["assignees"].([]any)) != 2 {
+		t.Fatal(v)
+	}
+	v = obj(a.call("PATCH", path, `{"state":"open","labels":[],"assignees":[]}`, 200))
+	if v["state_reason"] != "reopened" || v["closed_at"] != nil || v["assignee"] != nil || len(v["assignees"].([]any)) != 0 || len(v["labels"].([]any)) != 0 {
+		t.Fatal(v)
+	}
+	v = obj(a.call("PATCH", path, `{"state_reason":null}`, 200))
+	if v["state_reason"] != nil {
+		t.Fatal(v)
+	}
+	otherPull := obj(a.call("GET", "/repos/acme/other/issues/1", "", 200))
+	if otherPull["title"] != "other pull" || len(otherPull["labels"].([]any)) != 0 || len(otherPull["assignees"].([]any)) != 0 {
+		t.Fatal(otherPull)
+	}
+	a.call("PATCH", "/repos/acme/other/issues/2", `{"title":"bad"}`, 404)
+}

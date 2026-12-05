@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS issue_comments (id INTEGER PRIMARY KEY AUTOINCREMENT,
 CREATE TABLE IF NOT EXISTS pull_issue_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, body TEXT NOT NULL DEFAULT '', user_login TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS issue_dependencies (issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, depends_on_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, PRIMARY KEY(issue_id,depends_on_id));
 CREATE TABLE IF NOT EXISTS sub_issues (parent_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, child_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, PRIMARY KEY(parent_id,child_id));
+CREATE TABLE IF NOT EXISTS pull_issue_assignees (pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, login TEXT NOT NULL, PRIMARY KEY(pull_request_id,login));
+CREATE TABLE IF NOT EXISTS pull_issue_details (pull_request_id INTEGER PRIMARY KEY REFERENCES pull_requests(id) ON DELETE CASCADE, state_reason TEXT);
 CREATE TABLE IF NOT EXISTS pull_request_labels (pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE, PRIMARY KEY(pull_request_id,label_id));
 CREATE TABLE IF NOT EXISTS pull_request_details (pull_request_id INTEGER PRIMARY KEY REFERENCES pull_requests(id) ON DELETE CASCADE, user_login TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT);
 CREATE TABLE IF NOT EXISTS pr_review_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, pull_request_id INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE, review_id INTEGER REFERENCES pr_reviews(id) ON DELETE CASCADE, body TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', position INTEGER, line INTEGER, side TEXT NOT NULL DEFAULT '', commit_id TEXT NOT NULL DEFAULT '', user_login TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -198,7 +200,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		for _, old := range collisions {
 			next++
-			for _, q := range []string{`UPDATE pull_requests SET id=? WHERE id=?`, `UPDATE pr_reviews SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_request_details SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_request_labels SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_issue_comments SET pull_request_id=? WHERE pull_request_id=?`} {
+			for _, q := range []string{`UPDATE pull_requests SET id=? WHERE id=?`, `UPDATE pr_reviews SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_request_details SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_request_labels SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_issue_assignees SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_issue_details SET pull_request_id=? WHERE pull_request_id=?`, `UPDATE pull_issue_comments SET pull_request_id=? WHERE pull_request_id=?`} {
 				if _, err = tx.ExecContext(ctx, q, next, old); err != nil {
 					return err
 				}
