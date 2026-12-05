@@ -83,8 +83,11 @@ func TestIssueCRUDLabelsCommentsPagination(t *testing.T) {
 	a.call("PATCH", base+"/labels/bug", `{"color":"xyz"}`, 422)
 	a.call("POST", base+"/labels", `{"name":"triage","color":"123456"}`, 201)
 	a.call("POST", base+"/labels", `{"name":"BUG"}`, 422)
-	a.call("PATCH", base+"/labels/triage", `{"name":"BUG"}`, 422)
-	a.call("PATCH", base+"/labels/triage", `{"name":"ready"}`, 200)
+	a.call("PATCH", base+"/labels/triage", `{"new_name":"BUG"}`, 422)
+	renamed := obj(a.call("PATCH", base+"/labels/triage", `{"new_name":"ready"}`, 200))
+	if renamed["name"] != "ready" || renamed["url"] != a.ts.URL+base+"/labels/ready" {
+		t.Fatal(renamed)
+	}
 	first := obj(a.call("POST", base+"/issues", `{"title":"First","body":"text","labels":["bug"],"assignees":["bob"]}`, 201))
 	for _, k := range []string{"id", "number", "title", "body", "state", "state_reason", "labels", "assignees", "user", "author_association", "created_at", "updated_at", "closed_at", "issue_dependencies_summary", "sub_issues_summary"} {
 		if _, ok := first[k]; !ok {
@@ -419,9 +422,43 @@ func TestLabelNameWithEscapedSlash(t *testing.T) {
 	if len(v.([]any)) != 0 {
 		t.Fatal(v)
 	}
-	a.call("PATCH", base+"/labels/needs%2Fwork", `{"name":"done/work"}`, 200)
+	a.call("PATCH", base+"/labels/needs%2Fwork", `{"new_name":"done/work"}`, 200)
 	a.call("DELETE", base+"/labels/done%2Fwork", "", 204)
 	a.call("GET", "/repos/acme%2Fbad/demo/issues", "", 400)
+}
+
+func TestLabelRenameViaNewName(t *testing.T) {
+	a, _ := newIssueAPI(t)
+	base := "/repos/acme/demo"
+	a.call("POST", base+"/labels", `{"name":"old","color":"ff0000","description":"keep me"}`, 201)
+	a.call("POST", base+"/labels", `{"name":"taken"}`, 201)
+	a.call("POST", base+"/labels", `{"name":"blocked"}`, 201)
+	a.call("POST", base+"/issues", `{"title":"tagged","labels":["old"]}`, 201)
+	a.call("PATCH", base+"/labels/old", `{"new_name":"blocked"}`, 422)
+	a.call("PATCH", base+"/labels/old", `{"new_name":"BLOCKED"}`, 422)
+	a.call("PATCH", base+"/labels/old", `{"new_name":"  "}`, 422)
+	a.call("PATCH", base+"/labels/missing", `{"new_name":"renamed"}`, 404)
+	renamed := obj(a.call("PATCH", base+"/labels/old", `{"new_name":"new"}`, 200))
+	if renamed["name"] != "new" || renamed["url"] != a.ts.URL+base+"/labels/new" || renamed["color"] != "ff0000" || renamed["description"] != "keep me" {
+		t.Fatal(renamed)
+	}
+	names := []string{}
+	for _, v := range a.call("GET", base+"/labels", "", 200).([]any) {
+		names = append(names, obj(v)["name"].(string))
+	}
+	if strings.Join(names, ",") != "new,taken,blocked" {
+		t.Fatal(names)
+	}
+	issue := obj(a.call("GET", base+"/issues/1", "", 200))
+	if ls := issue["labels"].([]any); len(ls) != 1 || obj(ls[0])["name"] != "new" || obj(ls[0])["url"] != a.ts.URL+base+"/labels/new" {
+		t.Fatal(issue)
+	}
+	if len(a.call("GET", base+"/issues?labels=new", "", 200).([]any)) != 1 {
+		t.Fatal("renamed label lost issue association")
+	}
+	if len(a.call("GET", base+"/issues?labels=old", "", 200).([]any)) != 0 {
+		t.Fatal("old label name still associated")
+	}
 }
 
 func TestGraphPaginationAndSummaryTransitions(t *testing.T) {

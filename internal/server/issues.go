@@ -638,19 +638,19 @@ func (s *Server) repoLabels(w http.ResponseWriter, r *http.Request, repo int64, 
 	}
 	if len(p) == 1 && r.Method == "PATCH" {
 		var in struct {
-			Name        *string `json:"name"`
+			NewName     *string `json:"new_name"`
 			Color       *string `json:"color"`
 			Description *string `json:"description"`
 		}
 		if !decode(w, r, &in) {
 			return
 		}
-		if (in.Name != nil && strings.TrimSpace(*in.Name) == "") || (in.Color != nil && !validLabelColor(*in.Color)) {
+		if (in.NewName != nil && strings.TrimSpace(*in.NewName) == "") || (in.Color != nil && !validLabelColor(*in.Color)) {
 			message(w, 422, "Validation Failed")
 			return
 		}
 		var l label
-		e := db.QueryRow(`UPDATE labels SET name=COALESCE(?,name),color=COALESCE(?,color),description=COALESCE(?,description) WHERE repo_id=? AND name=? COLLATE NOCASE AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM labels other WHERE other.repo_id=labels.repo_id AND other.id!=labels.id AND other.name=? COLLATE NOCASE)) RETURNING id,name,color,description`, in.Name, in.Color, in.Description, repo, p[0], in.Name, in.Name).Scan(&l.ID, &l.Name, &l.Color, &l.Description)
+		e := db.QueryRow(`UPDATE labels SET name=COALESCE(?,name),color=COALESCE(?,color),description=COALESCE(?,description) WHERE repo_id=? AND name=? COLLATE NOCASE AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM labels other WHERE other.repo_id=labels.repo_id AND other.id!=labels.id AND other.name=? COLLATE NOCASE)) RETURNING id,name,color,description`, in.NewName, in.Color, in.Description, repo, p[0], in.NewName, in.NewName).Scan(&l.ID, &l.Name, &l.Color, &l.Description)
 		if e == sql.ErrNoRows {
 			var exists int
 			check := db.QueryRow(`SELECT 1 FROM labels WHERE repo_id=? AND name=? COLLATE NOCASE`, repo, p[0]).Scan(&exists)
