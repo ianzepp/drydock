@@ -2,6 +2,7 @@ package dispatcher
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -215,4 +216,100 @@ func TestResolveRejectsUnknownRef(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("persisted %d runs for unresolved ref", n)
 	}
+}
+
+func TestResolveCommitObjects(t *testing.T) {
+	db, g, repo, sha := seedRepo(t)
+	d := New(testConfig(db, g, t.TempDir()))
+	defer d.Close()
+	tree := strings.TrimSpace(string(mustGitRun(t, g, context.Background(), "acme", "demo", "rev-parse", "HEAD^{tree}")))
+	for _, ref := range []string{strings.Repeat("0", 40), tree} {
+		if err := d.WorkflowDispatch(context.Background(), repo, "ci.yml", ref, nil); !errors.Is(err, ErrRefNotFound) {
+			t.Fatalf("ref %s: %v", ref, err)
+		}
+	}
+	var count int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM workflow_runs`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("runs: %d, %v", count, err)
+	}
+	req := Request{Ref: sha}
+	if err := d.resolve(context.Background(), repo, &req); err != nil || req.HeadSHA != sha {
+		t.Fatalf("valid SHA: %+v %v", req, err)
+	}
+}
+
+func TestRecoveryRepairsCompletedRun(t *testing.T) {
+	db, g, repo, sha := seedRepo(t)
+	id := insertRun(t, db, repo, sha, "in_progress")
+	if _, err := db.DB.Exec(`UPDATE workflow_runs SET status='completed', conclusion='failure', log_path='saved', completed_at='2020-01-01T00:00:00Z' WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	d := New(testConfig(db, g, t.TempDir()))
+	defer d.Close()
+	for _, query := range []string{`SELECT status,conclusion,completed_at FROM workflow_jobs WHERE workflow_run_id=?`, `SELECT status,conclusion,completed_at FROM check_runs WHERE id=(SELECT check_run_id FROM workflow_runs WHERE id=?)`} {
+		var status, conclusion, completed string
+		if err := db.DB.QueryRow(query, id).Scan(&status, &conclusion, &completed); err != nil || status != "completed" || conclusion != "failure" || completed != "2020-01-01T00:00:00Z" {
+			t.Fatalf("repair: %s %s %s %v", status, conclusion, completed, err)
+		}
+	}
+}
+
+func TestCompletionRollsBackOnJobFailure(t *testing.T) {
+	db, g, repo, sha := seedRepo(t)
+	d := New(testConfig(db, g, t.TempDir()))
+	defer d.Close()
+	id := insertRun(t, db, repo, sha, "in_progress")
+	var job, check int64
+	if err := db.DB.QueryRow(`SELECT j.id,r.check_run_id FROM workflow_runs r JOIN workflow_jobs j ON j.workflow_run_id=r.id WHERE r.id=?`, id).Scan(&job, &check); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`CREATE TRIGGER fail_job BEFORE UPDATE ON workflow_jobs BEGIN SELECT RAISE(ABORT,'test failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	d.complete(context.Background(), id, job, check, "success", "log", "")
+	status, _, _ := runState(t, db, id)
+	if status != "in_progress" {
+		t.Fatalf("partial completion persisted: %s", status)
+	}
+}
+
+func TestRecoveryBacklogDoesNotBlockNew(t *testing.T) {
+	db, g, repo, sha := seedRepo(t)
+	// A full recovery queue must not prevent New from returning.
+	id := insertRun(t, db, repo, sha, "queued")
+	_, err := db.DB.Exec(`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<1030) INSERT INTO workflow_runs(repo_id,name,status,workflow_path,event,branch,head_sha,run_number,run_attempt,display_title,actor_login,inputs,created_at,updated_at) SELECT repo_id,name,'queued','unknown.yml',event,branch,head_sha,run_number,run_attempt,display_title,actor_login,inputs,created_at,updated_at FROM workflow_runs,n WHERE workflow_runs.id=?`, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first worker waits on a script until after New has returned.
+	gate := filepath.Join(t.TempDir(), "gate")
+	shipyard := t.TempDir()
+	script := filepath.Join(shipyard, "triage", "run-status-triage")
+	if err := os.MkdirAll(filepath.Dir(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nwhile [ ! -f '"+gate+"' ]; do sleep 0.05; done\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`UPDATE workflow_runs SET workflow_path='status-triage.yml' WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(db, g, shipyard)
+	cfg.Workers = 1
+	cfg.Timeout = 5 * time.Second
+	result := make(chan *Dispatcher, 1)
+	go func() { result <- New(cfg) }()
+	var d *Dispatcher
+	select {
+	case d = <-result:
+	case <-time.After(3 * time.Second):
+		_ = os.WriteFile(gate, []byte("go"), 0600)
+		d = <-result
+		d.Close()
+		t.Fatal("New blocked on recovery queue")
+	}
+	if err := os.WriteFile(gate, []byte("go"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
 }

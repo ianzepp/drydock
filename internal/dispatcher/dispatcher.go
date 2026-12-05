@@ -64,6 +64,7 @@ type Dispatcher struct {
 	queue     chan int64
 	wg        sync.WaitGroup
 	closeOnce sync.Once
+	recovery  sync.WaitGroup
 }
 
 // ErrWorkflowNotFound reports a workflow name that DryDock does not map.
@@ -175,6 +176,9 @@ func (d *Dispatcher) recoverRuns() {
 	if !d.enabled() {
 		return
 	}
+	// Repair records left behind by older, non-atomic completion updates.
+	_, _ = d.cfg.Store.DB.Exec(`UPDATE workflow_jobs SET status='completed', conclusion=(SELECT conclusion FROM workflow_runs WHERE id=workflow_run_id), log_path=(SELECT log_path FROM workflow_runs WHERE id=workflow_run_id), completed_at=(SELECT completed_at FROM workflow_runs WHERE id=workflow_run_id), updated_at=? WHERE status!='completed' AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE status='completed')`, now())
+	_, _ = d.cfg.Store.DB.Exec(`UPDATE check_runs SET status='completed', conclusion=(SELECT conclusion FROM workflow_runs WHERE check_run_id=check_runs.id), completed_at=(SELECT completed_at FROM workflow_runs WHERE check_run_id=check_runs.id), updated_at=? WHERE status!='completed' AND id IN (SELECT check_run_id FROM workflow_runs WHERE status='completed' AND check_run_id>0)`, now())
 	rows, err := d.cfg.Store.DB.Query(`SELECT id FROM workflow_runs WHERE status IN ('queued','in_progress') ORDER BY id`)
 	if err != nil {
 		return
@@ -191,12 +195,16 @@ func (d *Dispatcher) recoverRuns() {
 		return
 	}
 	rows.Close()
-	t := now()
-	for _, id := range ids {
-		_, _ = d.cfg.Store.DB.Exec(`UPDATE workflow_jobs SET status='queued',started_at=NULL,updated_at=? WHERE workflow_run_id=?`, t, id)
-		_, _ = d.cfg.Store.DB.Exec(`UPDATE workflow_runs SET status='queued',started_at=NULL,updated_at=? WHERE id=?`, t, id)
-		d.queue <- id
-	}
+	d.recovery.Add(1)
+	go func() {
+		defer d.recovery.Done()
+		t := now()
+		for _, id := range ids {
+			_, _ = d.cfg.Store.DB.Exec(`UPDATE workflow_jobs SET status='queued',started_at=NULL,updated_at=? WHERE workflow_run_id=?`, t, id)
+			_, _ = d.cfg.Store.DB.Exec(`UPDATE workflow_runs SET status='queued',started_at=NULL,updated_at=? WHERE id=?`, t, id)
+			d.queue <- id
+		}
+	}()
 }
 
 // Close stops accepting work and waits for running and queued runs.
@@ -204,7 +212,7 @@ func (d *Dispatcher) Close() {
 	if d == nil {
 		return
 	}
-	d.closeOnce.Do(func() { close(d.queue) })
+	d.closeOnce.Do(func() { d.recovery.Wait(); close(d.queue) })
 	d.wg.Wait()
 }
 
@@ -309,9 +317,7 @@ func validSHA(s string) bool {
 func (d *Dispatcher) resolve(ctx context.Context, repo store.Repo, req *Request) error {
 	if req.HeadSHA == "" && req.Ref != "" {
 		switch {
-		case validSHA(req.Ref):
-			req.HeadSHA = strings.ToLower(req.Ref)
-		case !gitstore.ValidRef(req.Ref):
+		case !validSHA(req.Ref) && !gitstore.ValidRef(req.Ref):
 			return fmt.Errorf("%w: %s", ErrRefNotFound, req.Ref)
 		default:
 			out, err := d.cfg.Git.Run(ctx, repo.Owner.Login, repo.Name, "rev-parse", "--verify", "--end-of-options", req.Ref+"^{commit}", "--")
@@ -453,14 +459,14 @@ func (d *Dispatcher) execute(id int64) {
 	if err != nil {
 		return
 	}
+	var jobID int64
+	_ = d.cfg.Store.DB.QueryRowContext(ctx, `SELECT id FROM workflow_jobs WHERE workflow_run_id=? ORDER BY id LIMIT 1`, id).Scan(&jobID)
 	w, ok := LookupWorkflow(run.Workflow)
 	if !ok || len(w.Jobs) == 0 {
-		d.complete(ctx, id, 0, 0, "failure", "", "unknown workflow")
+		d.complete(ctx, id, jobID, run.CheckRunID, "failure", "", "unknown workflow")
 		return
 	}
 	job := w.Jobs[0]
-	var jobID int64
-	_ = d.cfg.Store.DB.QueryRowContext(ctx, `SELECT id FROM workflow_jobs WHERE workflow_run_id=? ORDER BY id LIMIT 1`, id).Scan(&jobID)
 	logPath := filepath.Join(d.cfg.DataDir, "logs", fmt.Sprintf("run-%d.log", id))
 	if err := os.MkdirAll(filepath.Dir(logPath), 0700); err != nil {
 		d.complete(ctx, id, jobID, run.CheckRunID, "failure", "", err.Error())
@@ -633,8 +639,19 @@ func (d *Dispatcher) complete(ctx context.Context, runID, jobID, checkRunID int6
 	if len(overrides) > 1 {
 		completed = overrides[1]
 	}
-	_, _ = d.cfg.Store.DB.ExecContext(ctx, `UPDATE workflow_runs SET status='completed',conclusion=?,log_path=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at) WHERE id=?`, conclusion, logPath, completed, t, started, runID)
-	_, _ = d.cfg.Store.DB.ExecContext(ctx, `UPDATE workflow_jobs SET status='completed',conclusion=?,log_path=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at) WHERE id=?`, conclusion, logPath, completed, t, started, jobID)
+	tx, err := d.cfg.Store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `UPDATE workflow_runs SET status='completed',conclusion=?,log_path=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at) WHERE id=?`, conclusion, logPath, completed, t, started, runID)
+	if err != nil {
+		return
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE workflow_jobs SET status='completed',conclusion=?,log_path=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at) WHERE id=?`, conclusion, logPath, completed, t, started, jobID)
+	if err != nil {
+		return
+	}
 	if checkRunID > 0 {
 		summary := ""
 		if failure != "" {
@@ -643,7 +660,10 @@ func (d *Dispatcher) complete(ctx context.Context, runID, jobID, checkRunID int6
 				summary = summary[:1000]
 			}
 		}
-		_, _ = d.cfg.Store.DB.ExecContext(ctx, `UPDATE check_runs SET status='completed',conclusion=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at),output_summary=? WHERE id=?`, conclusion, completed, t, started, summary, checkRunID)
+		_, err = tx.ExecContext(ctx, `UPDATE check_runs SET status='completed',conclusion=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at),output_summary=? WHERE id=?`, conclusion, completed, t, started, summary, checkRunID)
+	}
+	if err == nil {
+		_ = tx.Commit()
 	}
 }
 

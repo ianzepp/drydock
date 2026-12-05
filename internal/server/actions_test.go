@@ -254,6 +254,7 @@ func TestWorkflowDispatchQueuesVisibleRunAndLogs(t *testing.T) {
 	}
 	actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/actions/workflows/missing.yml/dispatches", `{"ref":"main"}`, 404)
 	actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/actions/workflows/status-triage.yml/dispatches", `{"ref":"../bad"}`, 422)
+	actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/actions/workflows/status-triage.yml/dispatches", `{"ref":"0000000000000000000000000000000000000000"}`, 422)
 	body := actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/actions/workflows/status-triage.yml/dispatches", `{"ref":"refs/heads/ghost"}`, 422)
 	if !strings.Contains(string(body), "No ref found") {
 		t.Fatalf("ghost ref body: %s", body)
