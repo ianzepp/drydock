@@ -214,6 +214,49 @@ func TestPublishDoesNotReplaceEmptyDirectory(t *testing.T) {
 	}
 }
 
+func TestRenameNoReplaceFallbackDoesNotReplace(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "destination")
+	for path, marker := range map[string]string{src: "source", dst: "destination"} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "marker"), []byte(marker), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := renameNoReplaceFallback(src, dst); !os.IsExist(err) {
+		t.Fatalf("expected existing destination error, got %v", err)
+	}
+	for path, want := range map[string]string{src: "source", dst: "destination"} {
+		marker, err := os.ReadFile(filepath.Join(path, "marker"))
+		if err != nil || string(marker) != want {
+			t.Fatalf("%s marker: %q %v", path, marker, err)
+		}
+	}
+}
+
+func TestRenameNoReplaceFallbackPublishesMissingDestination(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "destination")
+	if err := os.Mkdir(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "marker"), []byte("source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := renameNoReplaceFallback(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(src); !os.IsNotExist(err) {
+		t.Fatalf("source remains after publication: %v", err)
+	}
+	marker, err := os.ReadFile(filepath.Join(dst, "marker"))
+	if err != nil || string(marker) != "source" {
+		t.Fatalf("destination marker: %q %v", marker, err)
+	}
+}
+
 func TestInitDoesNotOverwriteConcurrentPath(t *testing.T) {
 	realGit, err := exec.LookPath("git")
 	if err != nil {
