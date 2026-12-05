@@ -5,7 +5,7 @@ archetypes = ["web-api"]
 trusted_bots = ["shipyard-agents[bot]"]
 
 [workflows."needs-ceo.yml"]
-every = "2h"
+every = "24h"
 
 [workflows."needs-cto.yml"]
 every = "4h"
