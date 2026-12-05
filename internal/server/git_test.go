@@ -409,3 +409,133 @@ func TestContentsGitUnavailable(t *testing.T) {
 		t.Fatalf("status %d: %s", w.Code, w.Body.String())
 	}
 }
+
+func TestDefaultBranchHEAD(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ts := httptest.NewServer(New(db, "secret"))
+	defer ts.Close()
+	request := func(method, path, body string, want int) []byte {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer secret")
+		res, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != want {
+			t.Fatalf("%s %s: %d: %s", method, path, res.StatusCode, b)
+		}
+		return b
+	}
+	git := func(where string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = where
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Bearer secret")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	request("POST", "/repos", `{"owner":"alice","name":"project","default_branch":"feature/start"}`, 201)
+	remote := ts.URL + "/alice/project.git"
+	work := filepath.Join(dir, "work")
+	git(dir, "clone", remote, work)
+	if branch := git(work, "symbolic-ref", "--short", "HEAD"); branch != "feature/start" {
+		t.Fatalf("initial branch: %s", branch)
+	}
+	git(work, "config", "user.name", "test")
+	git(work, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(work, "file"), []byte("first"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git(work, "add", "--", "file")
+	git(work, "commit", "-m", "first")
+	git(work, "push", "origin", "feature/start")
+	git(work, "checkout", "-b", "next/branch")
+	if err := os.WriteFile(filepath.Join(work, "file"), []byte("second"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git(work, "commit", "-am", "second")
+	git(work, "push", "origin", "next/branch")
+	request("PATCH", "/repos/alice/project", `{"name":"renamed","default_branch":"next/branch"}`, 200)
+	second := filepath.Join(dir, "second")
+	git(dir, "clone", ts.URL+"/alice/renamed.git", second)
+	if branch := git(second, "symbolic-ref", "--short", "HEAD"); branch != "next/branch" {
+		t.Fatalf("updated branch: %s", branch)
+	}
+	data, err := os.ReadFile(filepath.Join(second, "file"))
+	if err != nil || string(data) != "second" {
+		t.Fatalf("clone: %q %v", data, err)
+	}
+	var file struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(request("GET", "/repos/alice/renamed/contents/file", "", 200), &file); err != nil || file.Content != base64.StdEncoding.EncodeToString([]byte("second")) {
+		t.Fatalf("contents: %+v %v", file, err)
+	}
+	// A failed rename after changing HEAD must restore both metadata and HEAD.
+	stale := filepath.Join(dir, "repos", "alice", "stale.git")
+	if err := os.Mkdir(stale, 0700); err != nil {
+		t.Fatal(err)
+	}
+	request("PATCH", "/repos/alice/renamed", `{"name":"stale","default_branch":"feature/start"}`, 422)
+	head, err := os.ReadFile(filepath.Join(dir, "repos", "alice", "renamed.git", "HEAD"))
+	if err != nil || string(head) != "ref: refs/heads/next/branch\n" {
+		t.Fatalf("rollback HEAD: %q %v", head, err)
+	}
+	var repo struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := json.Unmarshal(request("GET", "/repos/alice/renamed", "", 200), &repo); err != nil || repo.DefaultBranch != "next/branch" {
+		t.Fatalf("rollback metadata: %+v %v", repo, err)
+	}
+}
+
+func TestDefaultBranchUpdateGitFailure(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := New(db, "secret")
+	request := func(method, path, body string, want int) []byte {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer secret")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s: %d %s", method, w.Code, w.Body.String())
+		}
+		return w.Body.Bytes()
+	}
+	request("POST", "/repos", `{"owner":"alice","name":"repo"}`, 201)
+	t.Setenv("PATH", t.TempDir())
+	request("PATCH", "/repos/alice/repo", `{"default_branch":"trunk"}`, 500)
+	var repo struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := json.Unmarshal(request("GET", "/repos/alice/repo", "", 200), &repo); err != nil || repo.DefaultBranch != "main" {
+		t.Fatalf("metadata: %+v %v", repo, err)
+	}
+	head, err := os.ReadFile(filepath.Join(dir, "repos", "alice", "repo.git", "HEAD"))
+	if err != nil || string(head) != "ref: refs/heads/main\n" {
+		t.Fatalf("HEAD: %q %v", head, err)
+	}
+}

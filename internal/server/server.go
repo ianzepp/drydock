@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -224,7 +225,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	initialized := false
 	repo, err := s.store.CreateRepoInitialized(r.Context(), in.Owner, in.Name, private, branch, del, func(repo store.Repo) error {
-		err := s.git.Init(r.Context(), repo.Owner.Login, repo.Name)
+		err := s.git.Init(r.Context(), repo.Owner.Login, repo.Name, repo.DefaultBranch)
 		initialized = err == nil
 		return err
 	})
@@ -262,8 +263,17 @@ func (s *Server) patch(w http.ResponseWriter, r *http.Request, owner, name strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var oldPath, newPath string
+	var previousBranch, headOwner, headRepo string
+	changedHead := false
 	moved := false
 	repo, err := s.store.UpdateRepoPrepared(r.Context(), owner, name, in.Name, in.Private, in.DefaultBranch, in.DeleteBranchOnMerge, func(old, updated store.Repo) error {
+		if old.DefaultBranch != updated.DefaultBranch {
+			if err := s.git.SetHEAD(r.Context(), old.Owner.Login, old.Name, updated.DefaultBranch); err != nil {
+				return err
+			}
+			previousBranch, headOwner, headRepo = old.DefaultBranch, old.Owner.Login, old.Name
+			changedHead = true
+		}
 		if old.Name == updated.Name {
 			return nil
 		}
@@ -286,6 +296,9 @@ func (s *Server) patch(w http.ResponseWriter, r *http.Request, owner, name strin
 	if err != nil {
 		if moved {
 			_ = os.Rename(newPath, oldPath)
+		}
+		if changedHead {
+			_ = s.git.SetHEAD(context.Background(), headOwner, headRepo, previousBranch)
 		}
 		if errors.Is(err, errNameTaken) {
 			message(w, 422, "Validation Failed")

@@ -41,21 +41,21 @@ func TestValidationAndInit(t *testing.T) {
 	s := New(t.TempDir())
 	ctx := context.Background()
 	for _, v := range []string{"../bad", "-bad", "a/b", "a\x00b"} {
-		if s.Init(ctx, v, "repo") == nil {
+		if s.Init(ctx, v, "repo", "main") == nil {
 			t.Errorf("accepted owner %q", v)
 		}
 		if _, err := s.Run(ctx, "owner", v, "status"); err == nil {
 			t.Errorf("accepted repo %q", v)
 		}
 	}
-	if err := s.Init(ctx, "owner", "repo"); err != nil {
+	if err := s.Init(ctx, "owner", "repo", "main"); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(s.Path("owner", "repo"), "HEAD"))
 	if err != nil || string(b) != "ref: refs/heads/main\n" {
 		t.Fatalf("HEAD: %q %v", b, err)
 	}
-	if err := s.Init(ctx, "owner", "repo"); err == nil {
+	if err := s.Init(ctx, "owner", "repo", "main"); err == nil {
 		t.Fatal("reinitialized existing repo")
 	}
 }

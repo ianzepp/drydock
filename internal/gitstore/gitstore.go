@@ -22,9 +22,9 @@ func New(dir string) *Store {
 	return &Store{Root: root}
 }
 func (s *Store) Path(owner, repo string) string { return filepath.Join(s.Root, owner, repo+".git") }
-func (s *Store) Init(ctx context.Context, owner, repo string) error {
-	if !store.ValidName(owner) || !store.ValidName(repo) {
-		return errors.New("invalid name")
+func (s *Store) Init(ctx context.Context, owner, repo, branch string) error {
+	if !store.ValidName(owner) || !store.ValidName(repo) || !ValidRef(branch) {
+		return errors.New("invalid name or branch")
 	}
 	p := s.Path(owner, repo)
 	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
@@ -33,11 +33,20 @@ func (s *Store) Init(ctx context.Context, owner, repo string) error {
 	if err := os.Mkdir(p, 0700); err != nil {
 		return err
 	}
-	if err := exec.CommandContext(ctx, "git", "init", "--bare", "--initial-branch=main", "--", p).Run(); err != nil {
+	if err := exec.CommandContext(ctx, "git", "init", "--bare", "--initial-branch="+branch, "--", p).Run(); err != nil {
 		_ = os.RemoveAll(p)
 		return err
 	}
 	return nil
+}
+
+// SetHEAD points the bare repository at its configured default branch.
+func (s *Store) SetHEAD(ctx context.Context, owner, repo, branch string) error {
+	if !ValidRef(branch) {
+		return errors.New("invalid branch")
+	}
+	_, err := s.Run(ctx, owner, repo, "symbolic-ref", "--", "HEAD", "refs/heads/"+branch)
+	return err
 }
 func ValidRef(s string) bool {
 	if s == "" || s == "@" || strings.HasPrefix(s, "-") || strings.HasPrefix(s, "/") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") || strings.Contains(s, "@{") {
