@@ -1,7 +1,10 @@
 package server
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ianzepp/drydock/internal/gitstore"
 	"github.com/ianzepp/drydock/internal/store"
@@ -174,6 +178,9 @@ func TestPullRequestLifecycle(t *testing.T) {
 	if review.State != "APPROVED" || review.CommitID != f.feat || review.User.Login != "alice" {
 		t.Fatalf("review: %+v", review)
 	}
+	if !strings.HasSuffix(review.HTMLURL, "/pull/2#pullrequestreview-"+strconv.FormatInt(review.ID, 10)) || !strings.HasSuffix(review.PullRequestURL, "/pulls/2") {
+		t.Fatalf("review urls: %+v", review)
+	}
 	f.request("POST", "/repos/acme/demo/pulls/2/reviews", `{"event":"NOPE"}`, 422)
 	var reviews []pullReview
 	if err := json.Unmarshal(f.request("GET", "/repos/acme/demo/pulls/2/reviews", "", 200), &reviews); err != nil || len(reviews) != 1 {
@@ -274,4 +281,115 @@ func TestPullRequestLifecycle(t *testing.T) {
 		t.Fatalf("issue not closed: %+v", closed)
 	}
 	f.request("GET", "/repos/acme/demo/branches/feature", "", 404)
+	var mergedFiles []pullFile
+	if err := json.Unmarshal(f.request("GET", "/repos/acme/demo/pulls/2/files", "", 200), &mergedFiles); err != nil {
+		t.Fatal(err)
+	}
+	if len(mergedFiles) != 1 || mergedFiles[0].Filename != "other.txt" || !strings.Contains(mergedFiles[0].Patch, "+two") {
+		t.Fatalf("merged files: %+v", mergedFiles)
+	}
+}
+
+func TestMergeRefsPinnedHead(t *testing.T) {
+	f := newPullFixture(t)
+	s := New(f.db, "secret", "alice")
+	ctx := t.Context()
+	baseSHA := testGit(t, f.bare, "rev-parse", "refs/heads/main")
+	headSHA := testGit(t, f.bare, "rev-parse", "refs/heads/feature")
+	newSHA := testGit(t, f.bare, "commit-tree", headSHA+"^{tree}", "-p", baseSHA, "-m", "squash")
+
+	// A push to the head branch during the merge aborts the whole update.
+	if err := s.updateMergeRefs(ctx, "acme", "demo", "main", baseSHA, newSHA, "feature", f.conf); !errors.Is(err, errHeadModified) {
+		t.Fatalf("stale head: %v", err)
+	}
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got != baseSHA {
+		t.Fatalf("base advanced on head mismatch: %s", got)
+	}
+
+	// A concurrent base push aborts too, and the head stays put.
+	if err := s.updateMergeRefs(ctx, "acme", "demo", "main", f.conf, newSHA, "feature", headSHA); !errors.Is(err, errBaseModified) {
+		t.Fatalf("stale base: %v", err)
+	}
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/feature"); got != headSHA {
+		t.Fatalf("head moved on base mismatch: %s", got)
+	}
+
+	// Matching values advance the base and pin the head without moving it.
+	if err := s.updateMergeRefs(ctx, "acme", "demo", "main", baseSHA, newSHA, "feature", headSHA); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got != newSHA {
+		t.Fatalf("base not advanced: %s", got)
+	}
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/feature"); got != headSHA {
+		t.Fatalf("head moved: %s", got)
+	}
+
+	// Rewind only fires while the base still sits at the squash commit.
+	s.rewindMergeBase(ctx, "acme", "demo", "main", baseSHA, newSHA)
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got != baseSHA {
+		t.Fatalf("rewind: %s", got)
+	}
+	testGit(t, f.bare, "update-ref", "--", "refs/heads/main", newSHA, baseSHA)
+	testGit(t, f.bare, "update-ref", "--", "refs/heads/main", f.conf, newSHA)
+	s.rewindMergeBase(ctx, "acme", "demo", "main", baseSHA, newSHA)
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got != f.conf {
+		t.Fatalf("rewind clobbered a newer push: %s", got)
+	}
+}
+
+func TestMergeStaysConsistentWhenDatabaseFails(t *testing.T) {
+	f := newPullFixture(t)
+	var pr pullRequest
+	if err := json.Unmarshal(f.request("POST", "/repos/acme/demo/pulls", `{"title":"Feature","head":"feature","base":"main"}`, 201), &pr); err != nil {
+		t.Fatal(err)
+	}
+	mainBefore := testGit(t, f.bare, "rev-parse", "refs/heads/main")
+
+	// Hold the SQLite write lock from a second pool so the merge's database
+	// writes block until the request gives up.
+	blocker, err := sql.Open("sqlite", "file:"+f.db.DataDir+"/drydock.db?_pragma=busy_timeout(0)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	lock, err := blocker.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	rollback := func() { _, _ = lock.ExecContext(context.Background(), "ROLLBACK") }
+	defer rollback()
+	if _, err = lock.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The merge request is canceled while blocked on the write lock; neither
+	// the base ref nor the pull request may move.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, f.srv.URL+"/repos/acme/demo/pulls/1/merge", strings.NewReader(`{"merge_method":"squash"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	_, _ = f.srv.Client().Do(req)
+	cancel()
+
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got != mainBefore {
+		t.Fatalf("base advanced on failed merge: %s", got)
+	}
+	var got pullRequest
+	if err := json.Unmarshal(f.request("GET", "/repos/acme/demo/pulls/1", "", 200), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "open" || got.Merged {
+		t.Fatalf("pull mutated on failed merge: %+v", got)
+	}
+
+	// Releasing the lock makes the merge retryable.
+	rollback()
+	f.request("PUT", "/repos/acme/demo/pulls/1/merge", `{"merge_method":"squash"}`, 200)
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got == mainBefore {
+		t.Fatal("retry did not advance base")
+	}
 }

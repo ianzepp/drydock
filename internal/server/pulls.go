@@ -401,19 +401,45 @@ type pullFile struct {
 }
 
 // diffRange picks the merge base so files reflect the pull request only.
-func (s *Server) diffRange(ctx context.Context, owner, name, base, head string) (string, string, error) {
+// base is a branch resolved live; head is a commit SHA, so merged pulls whose
+// head branch was deleted on merge still serve their diff.
+func (s *Server) diffRange(ctx context.Context, owner, name, base, headSHA string) (string, string, error) {
 	baseSHA, err := s.refSHA(ctx, owner, name, base)
 	if err != nil {
 		return "", "", err
 	}
-	headSHA, err := s.refSHA(ctx, owner, name, head)
-	if err != nil {
-		return "", "", err
+	if !validSHA(headSHA) {
+		return "", "", errors.New("invalid sha")
 	}
 	out, err := s.git.Run(ctx, owner, name, "merge-base", baseSHA, headSHA)
 	if err == nil {
 		if mb := strings.TrimSpace(string(out)); validSHA(mb) {
 			return mb, headSHA, nil
+		}
+	}
+	return baseSHA, headSHA, nil
+}
+
+// mergedRange pins a merged pull's diff to the squash commit's parent (the
+// base at merge time) and the persisted head commit, so files stay stable
+// after the base advances and the head branch is deleted.
+func (s *Server) mergedRange(ctx context.Context, owner, name, mergeSHA, headSHA string) (string, string, error) {
+	if !validSHA(mergeSHA) || !validSHA(headSHA) {
+		return "", "", errors.New("invalid sha")
+	}
+	out, err := s.git.Run(ctx, owner, name, "rev-parse", "--verify", "--end-of-options", mergeSHA+"^", "--")
+	if err != nil {
+		return "", "", errors.New("merge parent unavailable")
+	}
+	baseSHA := strings.TrimSpace(string(out))
+	if !validSHA(baseSHA) {
+		return "", "", errors.New("merge parent unavailable")
+	}
+	// Three-dot diff against the base as it stood at merge time, so the
+	// files reflect the pull request, not the base's later history.
+	if mb, e := s.git.Run(ctx, owner, name, "merge-base", baseSHA, headSHA); e == nil {
+		if mbSHA := strings.TrimSpace(string(mb)); validSHA(mbSHA) {
+			return mbSHA, headSHA, nil
 		}
 	}
 	return baseSHA, headSHA, nil
@@ -425,7 +451,15 @@ func (s *Server) pullFiles(w http.ResponseWriter, r *http.Request, owner, name s
 		handleError(w, err)
 		return
 	}
-	base, head, err := s.diffRange(r.Context(), owner, name, v.Base.Ref, v.Head.Ref)
+	// v.Head.SHA is the live head commit for open pulls and the persisted
+	// head commit once merged (or once the head branch is deleted).
+	var base, head string
+	if v.Merged && v.MergeCommitSHA != nil && *v.MergeCommitSHA != "" {
+		base, head, err = s.mergedRange(r.Context(), owner, name, *v.MergeCommitSHA, v.Head.SHA)
+	}
+	if !v.Merged || err != nil {
+		base, head, err = s.diffRange(r.Context(), owner, name, v.Base.Ref, v.Head.SHA)
+	}
 	if err != nil {
 		handleError(w, err)
 		return
@@ -581,7 +615,7 @@ func (s *Server) pullReviews(w http.ResponseWriter, r *http.Request, owner, name
 			handleError(w, err)
 			return
 		}
-		review, err := s.review(r, owner, name, id)
+		review, err := s.review(r, owner, name, v.Number, id)
 		if err != nil {
 			handleError(w, err)
 			return
@@ -600,7 +634,7 @@ func (s *Server) pullReviews(w http.ResponseWriter, r *http.Request, owner, name
 	}
 	out := []pullReview{}
 	for _, id := range paginate(w, r, list) {
-		review, err := s.review(r, owner, name, id)
+		review, err := s.review(r, owner, name, v.Number, id)
 		if err != nil {
 			handleError(w, err)
 			return
@@ -610,14 +644,14 @@ func (s *Server) pullReviews(w http.ResponseWriter, r *http.Request, owner, name
 	reply(w, 200, out)
 }
 
-func (s *Server) review(r *http.Request, owner, name string, id int64) (pullReview, error) {
+func (s *Server) review(r *http.Request, owner, name string, number, id int64) (pullReview, error) {
 	var v pullReview
 	err := s.store.DB.QueryRow(`SELECT r.id,COALESCE(r.user_login,''),r.body,r.state,COALESCE(r.commit_id,''),COALESCE(r.created_at,'') FROM pr_reviews r WHERE r.id=?`, id).Scan(&v.ID, &v.User.Login, &v.Body, &v.State, &v.CommitID, &v.SubmittedAt)
 	v.AuthorAssociation = "OWNER"
 	_, origin := apiOrigins(r)
 	repoURL := apiRoot(r, owner, name)
-	v.HTMLURL = fmt.Sprintf("%s/%s/pull/%d#pullrequestreview-%d", origin, url.PathEscape(owner)+"/"+url.PathEscape(name), 0, v.ID)
-	v.PullRequestURL = repoURL + "/pulls/0"
+	v.HTMLURL = fmt.Sprintf("%s/%s/pull/%d#pullrequestreview-%d", origin, url.PathEscape(owner)+"/"+url.PathEscape(name), number, v.ID)
+	v.PullRequestURL = repoURL + fmt.Sprintf("/pulls/%d", number)
 	return v, err
 }
 
@@ -814,12 +848,13 @@ func (s *Server) mergePull(w http.ResponseWriter, r *http.Request, owner, name s
 		handleError(w, errors.New("invalid commit"))
 		return
 	}
-	if _, err = s.git.Run(r.Context(), owner, name, "update-ref", "--", "refs/heads/"+v.Base.Ref, newSHA, baseSHA); err != nil {
-		message(w, 409, "Base branch was modified. Review and try the merge again.")
-		return
-	}
 	mergedAt := now()
 	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	defer func() {
+		if tx != nil {
+			tx.Rollback()
+		}
+	}()
 	if err == nil {
 		_, err = tx.Exec(`UPDATE pull_requests SET state='closed' WHERE id=?`, v.ID)
 	}
@@ -838,9 +873,27 @@ func (s *Server) mergePull(w http.ResponseWriter, r *http.Request, owner, name s
 		}
 	}
 	if err == nil {
+		// Advance the base to the squash commit while pinning the head to the
+		// reviewed SHA in one atomic git transaction, so a concurrent push to
+		// either ref aborts the whole merge.
+		err = s.updateMergeRefs(r.Context(), owner, name, v.Base.Ref, baseSHA, newSHA, v.Head.Ref, headSHA)
+	}
+	if err == nil {
 		err = tx.Commit()
 	}
 	if err != nil {
+		if errors.Is(err, errHeadModified) {
+			message(w, 409, "Head branch was modified. Review and try the merge again.")
+			return
+		}
+		if errors.Is(err, errBaseModified) {
+			message(w, 409, "Base branch was modified. Review and try the merge again.")
+			return
+		}
+		// The base may already carry the squash commit while the database
+		// commit failed; rewind it so the pull request stays open and the
+		// merge stays retryable.
+		s.rewindMergeBase(context.Background(), owner, name, v.Base.Ref, baseSHA, newSHA)
 		handleError(w, err)
 		return
 	}
@@ -848,6 +901,48 @@ func (s *Server) mergePull(w http.ResponseWriter, r *http.Request, owner, name s
 		_, _ = s.git.Run(r.Context(), owner, name, "update-ref", "-d", "--", "refs/heads/"+v.Head.Ref, headSHA)
 	}
 	reply(w, 200, map[string]any{"sha": newSHA, "merged": true, "message": "Pull Request successfully merged"})
+}
+
+var (
+	errBaseModified = errors.New("base branch was modified")
+	errHeadModified = errors.New("head branch was modified")
+)
+
+// updateMergeRefs advances the base branch to the squash commit and pins the
+// head branch to the reviewed SHA in a single atomic git transaction. If any
+// expected old value no longer matches — a concurrent push to either ref —
+// the transaction aborts and no ref moves.
+func (s *Server) updateMergeRefs(ctx context.Context, owner, name, baseRef, baseSHA, newSHA, headRef, headSHA string) error {
+	stdin := fmt.Sprintf("update refs/heads/%s %s %s\n", baseRef, newSHA, baseSHA)
+	if headRef != baseRef {
+		stdin += fmt.Sprintf("update refs/heads/%s %s %s\n", headRef, headSHA, headSHA)
+	}
+	if _, err := s.git.RunInput(ctx, owner, name, stdin, nil, "update-ref", "--stdin"); err != nil {
+		if isExit(err) {
+			stderr := gitStderr(err)
+			if headRef != baseRef && strings.Contains(stderr, "refs/heads/"+headRef) {
+				return errHeadModified
+			}
+			return errBaseModified
+		}
+		return err
+	}
+	return nil
+}
+
+// rewindMergeBase restores the base branch after a merge whose database commit
+// failed once the refs had already advanced, keeping git and the pull request
+// consistent. It only moves the base if it still sits at newSHA.
+func (s *Server) rewindMergeBase(ctx context.Context, owner, name, baseRef, baseSHA, newSHA string) {
+	_, _ = s.git.Run(ctx, owner, name, "update-ref", "--", "refs/heads/"+baseRef, baseSHA, newSHA)
+}
+
+func gitStderr(err error) string {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return string(exit.Stderr)
+	}
+	return ""
 }
 
 func referencedIssues(text string) []int64 {
