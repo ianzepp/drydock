@@ -411,7 +411,10 @@ func (s *Server) issuesCollection(w http.ResponseWriter, r *http.Request, repo i
 			return
 		}
 		if in.Labels != nil {
-			s.dispatchIssueLabels(r.Context(), repo, id, *in.Labels)
+			if err := s.dispatchIssueLabels(r.Context(), repo, id, *in.Labels); err != nil {
+				handleError(w, err)
+				return
+			}
 		}
 		v, e := s.issue(r, id)
 		if e != nil {
@@ -512,9 +515,13 @@ func (s *Server) issueItem(w http.ResponseWriter, r *http.Request, id int64) {
 		defer tx.Rollback()
 		var repo int64
 		var old string
+		var oldLabels []label
 		_, e = tx.Exec(`UPDATE issues SET title=title WHERE id=?`, id)
 		if e == nil {
 			e = tx.QueryRow(`SELECT repo_id,state FROM issues WHERE id=?`, id).Scan(&repo, &old)
+		}
+		if e == nil {
+			oldLabels, e = issueLabelsAt(tx, id)
 		}
 		if e == nil {
 			_, e = tx.Exec(`UPDATE issues SET title=COALESCE(?,title),body=COALESCE(?,body),state=COALESCE(?,state) WHERE id=?`, in.Title, in.Body, in.State, id)
@@ -541,7 +548,10 @@ func (s *Server) issueItem(w http.ResponseWriter, r *http.Request, id int64) {
 			return
 		}
 		if in.Labels != nil {
-			s.dispatchIssueLabels(r.Context(), repo, id, *in.Labels)
+			if err := s.dispatchIssueLabels(r.Context(), repo, id, newLabels(oldLabels, *in.Labels)); err != nil {
+				handleError(w, err)
+				return
+			}
 		}
 	} else if r.Method != "GET" {
 		message(w, 404, "Not Found")
@@ -553,6 +563,24 @@ func (s *Server) issueItem(w http.ResponseWriter, r *http.Request, id int64) {
 		return
 	}
 	reply(w, 200, v)
+}
+
+// issueLabelsAt reads the labels currently attached to an issue inside a transaction.
+func issueLabelsAt(tx *sql.Tx, id int64) ([]label, error) {
+	rows, err := tx.Query(`SELECT l.name FROM issue_labels il JOIN labels l ON l.id=il.label_id WHERE il.issue_id=? ORDER BY l.id`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []label{}
+	for rows.Next() {
+		var l label
+		if err := rows.Scan(&l.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
 }
 func labels(db *sql.DB, query string, args ...any) ([]label, error) {
 	rows, e := db.Query(query, args...)
@@ -817,9 +845,15 @@ func (s *Server) issueLabels(w http.ResponseWriter, r *http.Request, repo, id in
 			return
 		}
 		if pull {
-			s.dispatchPullLabels(r.Context(), repo, id, added)
+			if err := s.dispatchPullLabels(r.Context(), repo, id, added); err != nil {
+				handleError(w, err)
+				return
+			}
 		} else {
-			s.dispatchIssueLabels(r.Context(), repo, id, added)
+			if err := s.dispatchIssueLabels(r.Context(), repo, id, added); err != nil {
+				handleError(w, err)
+				return
+			}
 		}
 	} else if r.Method != "GET" {
 		message(w, 404, "Not Found")

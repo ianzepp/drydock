@@ -3,13 +3,16 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ianzepp/drydock/internal/dispatcher"
 	"github.com/ianzepp/drydock/internal/gitstore"
@@ -201,11 +204,14 @@ func (s *Server) actionDispatch(w http.ResponseWriter, r *http.Request, repo sto
 		return
 	}
 	if err := s.dispatcher.WorkflowDispatch(r.Context(), repo, spec.Path, ref, inputs); err != nil {
-		if err == dispatcher.ErrWorkflowNotFound {
+		switch {
+		case errors.Is(err, dispatcher.ErrWorkflowNotFound):
 			message(w, 404, "Not Found")
-			return
+		case errors.Is(err, dispatcher.ErrRefNotFound):
+			message(w, 422, "No ref found for: "+ref)
+		default:
+			handleError(w, err)
 		}
-		handleError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -441,64 +447,99 @@ func (s *Server) repoByID(ctx context.Context, id int64) (store.Repo, error) {
 	return r, err
 }
 
-func (s *Server) dispatchIssueLabels(ctx context.Context, repoID, issueID int64, labels []string) {
+// dispatchIssueLabels queues workflows for freshly applied issue labels.
+// The mutation has already committed, so a failure is reported instead of
+// dropped, and the event survives a canceled request.
+func (s *Server) dispatchIssueLabels(ctx context.Context, repoID, issueID int64, labels []string) error {
 	if s.dispatcher == nil || len(labels) == 0 {
-		return
+		return nil
 	}
+	ctx = context.WithoutCancel(ctx)
 	var number int64
 	if err := s.store.DB.QueryRowContext(ctx, `SELECT number FROM issues WHERE id=?`, issueID).Scan(&number); err != nil {
-		return
+		return err
 	}
 	repo, err := s.repoByID(ctx, repoID)
 	if err != nil {
-		return
+		return err
 	}
+	var errs []error
 	for _, label := range labels {
-		_ = s.dispatcher.IssueLabeled(ctx, repo, number, label)
+		if err := s.dispatcher.IssueLabeled(ctx, repo, number, label); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
-func (s *Server) dispatchPullLabels(ctx context.Context, repoID, pullID int64, labels []string) {
+// dispatchPullLabels queues workflows for freshly applied pull-request labels.
+func (s *Server) dispatchPullLabels(ctx context.Context, repoID, pullID int64, labels []string) error {
 	if s.dispatcher == nil || len(labels) == 0 {
-		return
+		return nil
 	}
+	ctx = context.WithoutCancel(ctx)
 	var number int64
 	var ref, sha string
 	err := s.store.DB.QueryRowContext(ctx, `SELECT p.number,COALESCE(d.head_ref,''),COALESCE(d.head_sha,'') FROM pull_requests p LEFT JOIN pull_request_details d ON d.pull_request_id=p.id WHERE p.id=?`, pullID).Scan(&number, &ref, &sha)
 	if err != nil {
-		return
+		return err
 	}
 	repo, err := s.repoByID(ctx, repoID)
 	if err != nil {
-		return
+		return err
 	}
 	if live, err := s.refSHA(ctx, repo.Owner.Login, repo.Name, ref); err == nil {
 		sha = live
 	}
+	var errs []error
 	for _, label := range labels {
-		_ = s.dispatcher.PullLabeled(ctx, repo, number, label, ref, sha)
+		if err := s.dispatcher.PullLabeled(ctx, repo, number, label, ref, sha); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
-func (s *Server) dispatchPullOpened(ctx context.Context, repo store.Repo, number int64, headRef, headSHA string) {
+func (s *Server) dispatchPullOpened(ctx context.Context, repo store.Repo, number int64, headRef, headSHA string) error {
 	if s.dispatcher == nil {
-		return
+		return nil
 	}
-	_ = s.dispatcher.PullOpened(ctx, repo, number, headRef, headSHA)
+	return s.dispatcher.PullOpened(context.WithoutCancel(ctx), repo, number, headRef, headSHA)
 }
 
+// retryEnqueue retries a queue attempt for events whose HTTP response was
+// already committed and can therefore no longer report a failure.
+func retryEnqueue(fn func() error) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+		}
+		if err = fn(); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// dispatchBranchPush queues push workflows after the git HTTP response has been
+// committed, so failures are retried and logged rather than surfaced.
 func (s *Server) dispatchBranchPush(ctx context.Context, repo store.Repo, branch, sha string) {
 	if s.dispatcher == nil {
 		return
 	}
+	ctx = context.WithoutCancel(ctx)
 	var number int64
 	var headSHA string
 	err := s.store.DB.QueryRowContext(ctx, `SELECT p.number,COALESCE(d.head_sha,'') FROM pull_requests p JOIN pull_request_details d ON d.pull_request_id=p.id WHERE p.repo_id=? AND p.state='open' AND d.head_ref=? ORDER BY p.id DESC LIMIT 1`, repo.ID, branch).Scan(&number, &headSHA)
 	if err == nil {
-		_ = s.dispatcher.PullPushed(ctx, repo, number, branch, sha)
-		return
+		err = retryEnqueue(func() error { return s.dispatcher.PullPushed(ctx, repo, number, branch, sha) })
+	} else {
+		err = retryEnqueue(func() error { return s.dispatcher.BranchPushed(ctx, repo, branch, sha) })
 	}
-	_ = s.dispatcher.BranchPushed(ctx, repo, branch, sha)
+	if err != nil {
+		log.Printf("drydock: branch push %s/%s@%s not queued: %v", repo.Owner.Login, repo.Name, branch, err)
+	}
 }
 
 func newLabels(old []label, names []string) []string {

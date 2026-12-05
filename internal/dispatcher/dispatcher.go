@@ -69,6 +69,9 @@ type Dispatcher struct {
 // ErrWorkflowNotFound reports a workflow name that DryDock does not map.
 var ErrWorkflowNotFound = errors.New("workflow not found")
 
+// ErrRefNotFound reports a requested ref that does not resolve to a commit.
+var ErrRefNotFound = errors.New("ref not found")
+
 var workflows = []Workflow{
 	{Path: "agent.yml", Name: "Agent", Jobs: []Job{{Name: "agent", Script: "agent/run-agent"}}},
 	{Path: "ci.yml", Name: "CI", Jobs: []Job{{Name: "check", RepoScript: ".github/shipyard/check-changed"}}},
@@ -145,7 +148,8 @@ func LookupLabel(label string) (Workflow, bool) {
 	return LookupWorkflow(path)
 }
 
-// New starts the configured worker pool.
+// New starts the configured worker pool and requeues runs that an earlier
+// process persisted without finishing.
 func New(cfg Config) *Dispatcher {
 	if cfg.Workers < 1 {
 		cfg.Workers = 4
@@ -161,7 +165,38 @@ func New(cfg Config) *Dispatcher {
 		d.wg.Add(1)
 		go d.worker()
 	}
+	d.recoverRuns()
 	return d
+}
+
+// recoverRuns reloads persisted queued and interrupted runs so accepted work
+// survives a server restart instead of staying queued forever.
+func (d *Dispatcher) recoverRuns() {
+	if !d.enabled() {
+		return
+	}
+	rows, err := d.cfg.Store.DB.Query(`SELECT id FROM workflow_runs WHERE status IN ('queued','in_progress') ORDER BY id`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return
+	}
+	rows.Close()
+	t := now()
+	for _, id := range ids {
+		_, _ = d.cfg.Store.DB.Exec(`UPDATE workflow_jobs SET status='queued',started_at=NULL,updated_at=? WHERE workflow_run_id=?`, t, id)
+		_, _ = d.cfg.Store.DB.Exec(`UPDATE workflow_runs SET status='queued',started_at=NULL,updated_at=? WHERE id=?`, t, id)
+		d.queue <- id
+	}
 }
 
 // Close stops accepting work and waits for running and queued runs.
@@ -269,23 +304,31 @@ func validSHA(s string) bool {
 	return true
 }
 
+// resolve pins a request to a commit. A requested ref that does not resolve is
+// rejected; only a request with no ref at all falls back to the default branch.
 func (d *Dispatcher) resolve(ctx context.Context, repo store.Repo, req *Request) error {
 	if req.HeadSHA == "" && req.Ref != "" {
-		if validSHA(req.Ref) {
+		switch {
+		case validSHA(req.Ref):
 			req.HeadSHA = strings.ToLower(req.Ref)
-		} else if gitstore.ValidRef(req.Ref) {
+		case !gitstore.ValidRef(req.Ref):
+			return fmt.Errorf("%w: %s", ErrRefNotFound, req.Ref)
+		default:
 			out, err := d.cfg.Git.Run(ctx, repo.Owner.Login, repo.Name, "rev-parse", "--verify", "--end-of-options", req.Ref+"^{commit}", "--")
-			if err == nil {
-				if sha := strings.TrimSpace(string(out)); validSHA(sha) {
-					req.HeadSHA = sha
-				}
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
+			sha := strings.TrimSpace(string(out))
+			if err != nil || !validSHA(sha) {
+				return fmt.Errorf("%w: %s", ErrRefNotFound, req.Ref)
+			}
+			req.HeadSHA = sha
 		}
 	}
 	if req.Branch == "" {
 		req.Branch = strings.TrimPrefix(req.Ref, "refs/heads/")
 	}
-	if req.HeadSHA == "" && repo.DefaultBranch != "" {
+	if req.HeadSHA == "" && req.Ref == "" && repo.DefaultBranch != "" {
 		if out, err := d.cfg.Git.Run(ctx, repo.Owner.Login, repo.Name, "rev-parse", "--verify", "--end-of-options", "refs/heads/"+repo.DefaultBranch, "--"); err == nil {
 			if sha := strings.TrimSpace(string(out)); validSHA(sha) {
 				req.HeadSHA = sha

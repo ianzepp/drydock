@@ -1,0 +1,218 @@
+package dispatcher
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ianzepp/drydock/internal/gitstore"
+	"github.com/ianzepp/drydock/internal/store"
+)
+
+func gitRun(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// seedRepo creates a repository whose default branch carries an executable
+// check script, the way a real dispatch target looks.
+func seedRepo(t *testing.T) (*store.Store, *gitstore.Store, store.Repo, string) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "drydock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	ctx := context.Background()
+	repo, err := db.CreateRepo(ctx, "acme", "demo", false, "main", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := gitstore.New(db.DataDir)
+	if err := g.Init(ctx, "acme", "demo", "main"); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(dir, "work")
+	gitRun(t, dir, "init", "-b", "main", work)
+	gitRun(t, work, "config", "user.name", "test")
+	gitRun(t, work, "config", "user.email", "test@example.com")
+	script := filepath.Join(work, ".github", "shipyard", "check-changed")
+	if err := os.MkdirAll(filepath.Dir(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho recovery-ok\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, work, "add", ".github/shipyard/check-changed")
+	gitRun(t, work, "commit", "-m", "check")
+	gitRun(t, work, "remote", "add", "origin", g.Path("acme", "demo"))
+	gitRun(t, work, "push", "origin", "main")
+	sha := strings.TrimSpace(string(mustGitRun(t, g, ctx, "acme", "demo", "rev-parse", "HEAD")))
+	return db, g, repo, sha
+}
+
+func mustGitRun(t *testing.T, g *gitstore.Store, ctx context.Context, owner, name string, args ...string) []byte {
+	t.Helper()
+	out, err := g.Run(ctx, owner, name, args...)
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	return out
+}
+
+func testConfig(db *store.Store, g *gitstore.Store, shipyard string) Config {
+	return Config{
+		Store: db, Git: g, DataDir: db.DataDir, ShipyardDir: shipyard,
+		APIURL: "http://drydock.test", APIToken: "secret", Workers: 2, Timeout: 10 * time.Second,
+	}
+}
+
+// insertRun persists a run the way enqueue does, but with a chosen status, to
+// simulate work accepted by a previous process.
+func insertRun(t *testing.T, db *store.Store, repo store.Repo, sha, status string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := db.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	t0 := now()
+	var runID int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO workflow_runs(repo_id,name,status,workflow_path,event,branch,head_sha,run_number,run_attempt,display_title,actor_login,inputs,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+		repo.ID, "CI", status, "ci.yml", "push", "main", sha, 1, 1, "CI", "acme", "{}", t0, t0).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	var jobID int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO workflow_jobs(workflow_run_id,name,status,head_sha,created_at,updated_at) VALUES(?,?,?,?,?,?) RETURNING id`, runID, "check", status, sha, t0, t0).Scan(&jobID); err != nil {
+		t.Fatal(err)
+	}
+	var checkID int64
+	root := "http://drydock.test/repos/acme/demo"
+	if err := tx.QueryRowContext(ctx, `INSERT INTO check_runs(repo_id,name,status,head_sha,external_id,details_url,user_login,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id`,
+		repo.ID, "check", status, sha, "drydock-run-"+strconvI64(runID), root+"/actions/runs/"+strconvI64(runID), "acme", t0, t0).Scan(&checkID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET check_run_id=?,url=?,html_url=? WHERE id=?`, checkID, root+"/actions/runs/"+strconvI64(runID), root+"/actions/runs/"+strconvI64(runID), runID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return runID
+}
+
+func strconvI64(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
+
+func runState(t *testing.T, db *store.Store, id int64) (string, string, string) {
+	t.Helper()
+	var status, conclusion, logPath string
+	if err := db.DB.QueryRow(`SELECT status,COALESCE(conclusion,''),COALESCE(log_path,'') FROM workflow_runs WHERE id=?`, id).Scan(&status, &conclusion, &logPath); err != nil {
+		t.Fatal(err)
+	}
+	return status, conclusion, logPath
+}
+
+func waitForRuns(t *testing.T, db *store.Store, ids []int64) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		done := true
+		for _, id := range ids {
+			status, conclusion, _ := runState(t, db, id)
+			if status != "completed" || conclusion != "success" {
+				done = false
+				break
+			}
+		}
+		if done {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, id := range ids {
+		status, conclusion, _ := runState(t, db, id)
+		t.Logf("run %d: %s/%s", id, status, conclusion)
+	}
+	t.Fatalf("runs %v did not complete successfully", ids)
+}
+
+// TestNewRecoversPersistedRuns proves a restart reloads queued and interrupted
+// runs: both finish, log their script output, and complete their check runs.
+func TestNewRecoversPersistedRuns(t *testing.T) {
+	db, g, repo, sha := seedRepo(t)
+	shipyard := t.TempDir()
+	queued := insertRun(t, db, repo, sha, "queued")
+	interrupted := insertRun(t, db, repo, sha, "in_progress")
+
+	d := New(testConfig(db, g, shipyard))
+	defer d.Close()
+	waitForRuns(t, db, []int64{queued, interrupted})
+
+	for _, id := range []int64{queued, interrupted} {
+		status, conclusion, logPath := runState(t, db, id)
+		if status != "completed" || conclusion != "success" {
+			t.Fatalf("run %d: %s/%s", id, status, conclusion)
+		}
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("run %d log: %v", id, err)
+		}
+		if !strings.Contains(string(data), "recovery-ok") {
+			t.Fatalf("run %d log: %s", id, data)
+		}
+	}
+	var checkStatus, checkConclusion string
+	if err := db.DB.QueryRow(`SELECT status,conclusion FROM check_runs WHERE external_id=?`, "drydock-run-"+strconvI64(queued)).Scan(&checkStatus, &checkConclusion); err != nil {
+		t.Fatal(err)
+	}
+	if checkStatus != "completed" || checkConclusion != "success" {
+		t.Fatalf("check run: %s/%s", checkStatus, checkConclusion)
+	}
+}
+
+// TestResolveRejectsUnknownRef proves a dispatch ref that does not exist is
+// rejected instead of silently running the default branch, and that nothing is
+// persisted for it.
+func TestResolveRejectsUnknownRef(t *testing.T) {
+	db, g, repo, _ := seedRepo(t)
+	shipyard := t.TempDir()
+	d := New(testConfig(db, g, shipyard))
+	defer d.Close()
+
+	err := d.enqueue(context.Background(), repo, Request{Workflow: "ci.yml", Event: "push", Ref: "refs/heads/ghost", Branch: "ghost"})
+	if err == nil || !strings.Contains(err.Error(), ErrRefNotFound.Error()) {
+		t.Fatalf("enqueue ghost ref: %v", err)
+	}
+	var n int
+	if err := db.DB.QueryRow(`SELECT COUNT(*) FROM workflow_runs`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("persisted %d runs for unresolved ref", n)
+	}
+}

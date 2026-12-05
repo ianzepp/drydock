@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -253,6 +254,170 @@ func TestWorkflowDispatchQueuesVisibleRunAndLogs(t *testing.T) {
 	}
 	actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/actions/workflows/missing.yml/dispatches", `{"ref":"main"}`, 404)
 	actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/actions/workflows/status-triage.yml/dispatches", `{"ref":"../bad"}`, 422)
+	body := actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/actions/workflows/status-triage.yml/dispatches", `{"ref":"refs/heads/ghost"}`, 422)
+	if !strings.Contains(string(body), "No ref found") {
+		t.Fatalf("ghost ref body: %s", body)
+	}
+	var list struct {
+		TotalCount   int         `json:"total_count"`
+		WorkflowRuns []actionRun `json:"workflow_runs"`
+	}
+	data := actionRequest(t, client, ts.URL, "GET", "/repos/acme/demo/actions/runs?per_page=100", "", 200)
+	if err := json.Unmarshal(data, &list); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range list.WorkflowRuns {
+		if r.HeadBranch == "ghost" {
+			t.Fatalf("unresolved ref still queued a run: %+v", r)
+		}
+	}
+	if list.TotalCount != 1 {
+		t.Fatalf("runs after ghost ref: total=%d %+v", list.TotalCount, list.WorkflowRuns)
+	}
+}
+
+// countRuns returns how many completed runs carry a given workflow name.
+func countRuns(t *testing.T, client *http.Client, base, query, name string) int {
+	t.Helper()
+	data := actionRequest(t, client, base, "GET", "/repos/acme/demo/actions/runs?"+query, "", 200)
+	var list struct {
+		WorkflowRuns []actionRun `json:"workflow_runs"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, run := range list.WorkflowRuns {
+		if run.Name == name && run.Status == "completed" {
+			n++
+		}
+	}
+	return n
+}
+
+// TestIssuePatchDispatchesOnlyNewLabels proves PATCH replaces labels without
+// redispatching triggers that were already attached to the issue.
+func TestIssuePatchDispatchesOnlyNewLabels(t *testing.T) {
+	f := newPullFixture(t)
+	shipyard := t.TempDir()
+	stubShipyard(t, shipyard, "triage/run-status-triage", "triage-ran")
+	stubShipyard(t, shipyard, "plan/run-status-plan", "plan-ran")
+	d := newActionDispatcher(t, f.db, shipyard)
+	ts := httptest.NewServer(NewWithDispatcher(f.db, "secret", d, "alice"))
+	defer ts.Close()
+	client := ts.Client()
+
+	actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/labels", `{"name":"status:triage"}`, 201)
+	actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/labels", `{"name":"status:plan"}`, 201)
+	issue := actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/issues", `{"title":"bug"}`, 201)
+	var created struct {
+		Number int64 `json:"number"`
+	}
+	if err := json.Unmarshal(issue, &created); err != nil {
+		t.Fatal(err)
+	}
+	path := "/repos/acme/demo/issues/" + itoa(created.Number)
+
+	actionRequest(t, client, ts.URL, "PATCH", path, `{"labels":["status:triage"]}`, 200)
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if countRuns(t, client, ts.URL, "event=issues&per_page=100", "Status Triage") == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := countRuns(t, client, ts.URL, "event=issues&per_page=100", "Status Triage"); got != 1 {
+		t.Fatalf("first triage runs: %d", got)
+	}
+
+	// Replacing the labels with the same trigger must not redispatch it.
+	actionRequest(t, client, ts.URL, "PATCH", path, `{"labels":["status:triage"]}`, 200)
+	time.Sleep(400 * time.Millisecond)
+	if got := countRuns(t, client, ts.URL, "event=issues&per_page=100", "Status Triage"); got != 1 {
+		t.Fatalf("triage redispatched on identical PATCH: %d runs", got)
+	}
+
+	// Adding one new trigger alongside a kept one dispatches only the new one.
+	actionRequest(t, client, ts.URL, "PATCH", path, `{"labels":["status:triage","status:plan"]}`, 200)
+	deadline = time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if countRuns(t, client, ts.URL, "event=issues&per_page=100", "Status Plan") == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := countRuns(t, client, ts.URL, "event=issues&per_page=100", "Status Plan"); got != 1 {
+		t.Fatalf("plan runs: %d", got)
+	}
+	if got := countRuns(t, client, ts.URL, "event=issues&per_page=100", "Status Triage"); got != 1 {
+		t.Fatalf("triage runs after plan PATCH: %d", got)
+	}
+}
+
+// TestLabelDispatchFailureSurfaces proves an enqueue failure after the label
+// mutation committed is reported to the client instead of silently dropped,
+// and that no doomed run row is persisted.
+func TestLabelDispatchFailureSurfaces(t *testing.T) {
+	f := newPullFixture(t)
+	shipyard := t.TempDir()
+	stubShipyard(t, shipyard, "triage/run-status-triage", "triage-ran")
+	// The dispatcher points at an empty git root, so its ref resolution always fails.
+	d := dispatcher.New(dispatcher.Config{
+		Store: f.db, Git: gitstore.New(t.TempDir()), DataDir: f.db.DataDir,
+		ShipyardDir: shipyard, APIURL: "http://drydock.test", APIToken: "secret", Workers: 1, Timeout: 10 * time.Second,
+	})
+	t.Cleanup(d.Close)
+	ts := httptest.NewServer(NewWithDispatcher(f.db, "secret", d, "alice"))
+	defer ts.Close()
+	client := ts.Client()
+
+	actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/labels", `{"name":"status:triage"}`, 201)
+	actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/labels", `{"name":"status:plan"}`, 201)
+	issue := actionRequest(t, client, ts.URL, "POST", "/repos/acme/demo/issues", `{"title":"bug"}`, 201)
+	var created struct {
+		Number int64 `json:"number"`
+	}
+	if err := json.Unmarshal(issue, &created); err != nil {
+		t.Fatal(err)
+	}
+	path := "/repos/acme/demo/issues/" + itoa(created.Number)
+	actionRequest(t, client, ts.URL, "POST", path+"/labels", `["status:triage"]`, 500)
+	// Re-PATCHing a label the issue already carries dispatches nothing and succeeds.
+	actionRequest(t, client, ts.URL, "PATCH", path, `{"labels":["status:triage"]}`, 200)
+	// A genuinely new trigger still fails and is reported.
+	actionRequest(t, client, ts.URL, "PATCH", path, `{"labels":["status:triage","status:plan"]}`, 500)
+
+	var list struct {
+		TotalCount int `json:"total_count"`
+	}
+	data := actionRequest(t, client, ts.URL, "GET", "/repos/acme/demo/actions/runs?per_page=100", "", 200)
+	if err := json.Unmarshal(data, &list); err != nil {
+		t.Fatal(err)
+	}
+	if list.TotalCount != 0 {
+		t.Fatalf("failed dispatch still persisted %d runs", list.TotalCount)
+	}
+}
+
+func TestRetryEnqueue(t *testing.T) {
+	calls := 0
+	err := retryEnqueue(func() error {
+		calls++
+		if calls == 1 {
+			return errors.New("busy")
+		}
+		return nil
+	})
+	if err != nil || calls != 2 {
+		t.Fatalf("retryEnqueue: %v after %d calls", err, calls)
+	}
+	calls = 0
+	if err := retryEnqueue(func() error {
+		calls++
+		return errors.New("down")
+	}); err == nil || calls != 3 {
+		t.Fatalf("retryEnqueue exhaustion: %v after %d calls", err, calls)
+	}
 }
 
 func TestBranchPushThroughGitHTTPDispatchesCheck(t *testing.T) {
