@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -69,13 +70,20 @@ func run(args []string) int {
 			return 1
 		}
 		defer db.Close()
+		listener, err := net.Listen("tcp", *addr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer listener.Close()
 		handler := server.New(db, *token, *adminUser)
+		var d *dispatcher.Dispatcher
 		if *shipyardDir != "" {
 			baseURL := *publicURL
 			if baseURL == "" {
-				baseURL = "http://" + *addr
+				baseURL = "http://" + listener.Addr().String()
 			}
-			d := dispatcher.New(dispatcher.Config{
+			d = dispatcher.NewPaused(dispatcher.Config{
 				Store: db, Git: gitstore.New(db.DataDir), DataDir: db.DataDir,
 				ShipyardDir: *shipyardDir, APIURL: baseURL, APIToken: *token,
 				Workers: *workers, Timeout: 30 * time.Minute,
@@ -87,7 +95,10 @@ func run(args []string) int {
 		signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		finished := make(chan error, 1)
-		go func() { finished <- httpServer.ListenAndServe() }()
+		go func() { finished <- httpServer.Serve(listener) }()
+		if d != nil {
+			d.Start()
+		}
 		select {
 		case err := <-finished:
 			if !errors.Is(err, http.ErrServerClosed) {

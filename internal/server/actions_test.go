@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -754,5 +755,61 @@ func TestDispatchNestedHTTPHelper(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 204 {
 		t.Fatalf("dispatch %s", resp.Status)
+	}
+}
+
+func TestPushDispatchWithoutDispatcherPersistsIntent(t *testing.T) {
+	f := newPullFixture(t)
+	ts := httptest.NewServer(New(f.db, "secret"))
+	defer ts.Close()
+	actionRequest(t, ts.Client(), ts.URL, "POST", "/repos/acme/demo/pulls", `{"title":"feature","head":"feature","base":"main"}`, 201)
+	testGit(t, f.work, "checkout", "feature")
+	if err := os.WriteFile(filepath.Join(f.work, "offline"), []byte("push"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, f.work, "add", "offline")
+	testGit(t, f.work, "commit", "-m", "offline push")
+	sha := testGit(t, f.work, "rev-parse", "HEAD")
+	remote := strings.Replace(ts.URL, "http://", "http://user:secret@", 1) + "/acme/demo.git"
+	testGit(t, f.work, "push", remote, "feature")
+	var intents int
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM receive_intents`).Scan(&intents); err != nil || intents != 1 {
+		t.Fatalf("intents=%d: %v", intents, err)
+	}
+	shipyard := t.TempDir()
+	stubShipyard(t, shipyard, "review/run-review", "review")
+	newActionDispatcher(t, f.db, shipyard)
+	deadline := time.Now().Add(10 * time.Second)
+	var runs int
+	for time.Now().Before(deadline) {
+		if err := f.db.DB.QueryRow(`SELECT (SELECT count(*) FROM workflow_runs WHERE head_sha=?),(SELECT count(*) FROM receive_intents)`, sha).Scan(&runs, &intents); err != nil {
+			t.Fatal(err)
+		}
+		if runs == 2 && intents == 0 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("runs=%d intents=%d", runs, intents)
+}
+
+func TestPushDispatchWithoutDispatcherRejectsUnrecordedReceive(t *testing.T) {
+	f := newPullFixture(t)
+	ts := httptest.NewServer(New(f.db, "secret"))
+	defer ts.Close()
+	testGit(t, f.work, "checkout", "feature")
+	testGit(t, f.work, "commit", "--allow-empty", "-m", "unrecorded")
+	if _, err := f.db.DB.Exec(`CREATE TRIGGER reject_receive BEFORE INSERT ON receive_intents BEGIN SELECT RAISE(ABORT,'intent failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	remote := strings.Replace(ts.URL, "http://", "http://user:secret@", 1) + "/acme/demo.git"
+	cmd := exec.Command("git", "push", remote, "feature")
+	cmd.Dir = f.work
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("push unexpectedly succeeded: %s", out)
+	}
+	if got := testGit(t, f.work, "--git-dir", f.bare, "rev-parse", "refs/heads/feature"); got != f.feat {
+		t.Fatalf("ref advanced without intent: %s", got)
 	}
 }

@@ -493,3 +493,54 @@ func TestRecoveryFailsPartiallyClaimedRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoveryFailureBlocksClaimsAndRetries(t *testing.T) {
+	db, g, repo, sha := seedRepo(t)
+	interrupted := insertRun(t, db, repo, sha, "in_progress")
+	queued := insertRun(t, db, repo, sha, "queued")
+	logs := filepath.Join(db.DataDir, "logs")
+	if err := os.WriteFile(logs, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := New(testConfig(db, g, t.TempDir()))
+	defer d.Close()
+	time.Sleep(1200 * time.Millisecond)
+	if status, _, _ := runState(t, db, interrupted); status != "in_progress" {
+		t.Fatalf("interrupted: %s", status)
+	}
+	if status, _, _ := runState(t, db, queued); status != "queued" {
+		t.Fatalf("claimed despite failed recovery: %s", status)
+	}
+	if err := os.Remove(logs); err != nil {
+		t.Fatal(err)
+	}
+	waitForRuns(t, db, []int64{queued})
+	if status, conclusion, path := runState(t, db, interrupted); status != "completed" || conclusion != "failure" || path == "" {
+		t.Fatalf("recovery: %s %s %s", status, conclusion, path)
+	}
+}
+
+func TestRecoveryDatabaseFailureBlocksClaims(t *testing.T) {
+	db, g, repo, sha := seedRepo(t)
+	interrupted := insertRun(t, db, repo, sha, "in_progress")
+	queued := insertRun(t, db, repo, sha, "queued")
+	if _, err := db.DB.Exec(`CREATE TRIGGER fail_recovery BEFORE UPDATE ON workflow_runs BEGIN SELECT RAISE(ABORT,'recovery failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	d := New(testConfig(db, g, t.TempDir()))
+	defer d.Close()
+	time.Sleep(200 * time.Millisecond)
+	if status, _, _ := runState(t, db, interrupted); status != "in_progress" {
+		t.Fatalf("interrupted: %s", status)
+	}
+	if status, _, _ := runState(t, db, queued); status != "queued" {
+		t.Fatalf("queued: %s", status)
+	}
+	if _, err := db.DB.Exec(`DROP TRIGGER fail_recovery`); err != nil {
+		t.Fatal(err)
+	}
+	waitForRuns(t, db, []int64{queued})
+	if status, conclusion, _ := runState(t, db, interrupted); status != "completed" || conclusion != "failure" {
+		t.Fatalf("recovered: %s/%s", status, conclusion)
+	}
+}

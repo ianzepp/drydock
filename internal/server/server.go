@@ -29,11 +29,13 @@ type Server struct {
 	adminUser  string
 	git        *gitstore.Store
 	dispatcher *dispatcher.Dispatcher
+	receiver   *dispatcher.Dispatcher
 	mu         sync.RWMutex
 }
 
 func New(s *store.Store, token string, adminUser ...string) *Server {
 	srv := &Server{store: s, git: gitstore.New(s.DataDir), tokenHash: sha256.Sum256([]byte(token))}
+	srv.receiver = dispatcher.NewPaused(dispatcher.Config{Store: s, Git: srv.git, DataDir: s.DataDir})
 	if len(adminUser) > 0 {
 		srv.adminUser = adminUser[0]
 	}
@@ -44,6 +46,9 @@ func New(s *store.Store, token string, adminUser ...string) *Server {
 func NewWithDispatcher(s *store.Store, token string, d *dispatcher.Dispatcher, adminUser ...string) *Server {
 	srv := New(s, token, adminUser...)
 	srv.dispatcher = d
+	if d != nil {
+		srv.receiver = d
+	}
 	return srv
 }
 
@@ -158,15 +163,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		handler := &cgi.Handler{Path: gitPath, Args: []string{"http-backend"}, Env: []string{"GIT_PROJECT_ROOT=" + s.git.Root, "GIT_HTTP_EXPORT_ALL=1", "REMOTE_USER=drydock"}}
-		if service != "git-receive-pack" || s.dispatcher == nil {
+		if service != "git-receive-pack" {
 			handler.ServeHTTP(w, r2)
 			return
 		}
-		if _, err = s.dispatcher.BeginReceive(r.Context(), repo.ID, repo.Owner.Login, repo.Name); err != nil {
+		if _, err = s.receiver.BeginReceive(r.Context(), repo.ID, repo.Owner.Login, repo.Name); err != nil {
 			handleError(w, err)
 			return
 		}
-		defer s.dispatcher.EndReceive(repo.ID)
+		defer s.receiver.EndReceive(repo.ID)
 		handler.ServeHTTP(w, r2)
 		return
 	}

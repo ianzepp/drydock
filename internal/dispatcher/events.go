@@ -140,7 +140,9 @@ func (d *Dispatcher) EndReceive(repoID int64) {
 	d.receiveMu.Lock()
 	d.activeReceives[repoID]--
 	d.receiveMu.Unlock()
-	d.reconcileIntents(d.ctx)
+	if d.enabled() {
+		d.reconcileIntents(d.ctx)
+	}
 }
 
 var reconcileMu sync.Mutex

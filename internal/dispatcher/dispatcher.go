@@ -69,6 +69,7 @@ type Dispatcher struct {
 	cancel         context.CancelFunc
 	wg             sync.WaitGroup
 	closeOnce      sync.Once
+	startOnce      sync.Once
 	receiveMu      sync.Mutex
 	activeReceives map[int64]int
 }
@@ -155,9 +156,15 @@ func LookupLabel(label string) (Workflow, bool) {
 	return LookupWorkflow(path)
 }
 
-// New starts the configured worker pool and requeues runs that an earlier
-// process persisted without finishing.
+// New reconciles interrupted runs and starts the configured worker pool.
 func New(cfg Config) *Dispatcher {
+	d := NewPaused(cfg)
+	d.Start()
+	return d
+}
+
+// NewPaused constructs a dispatcher without starting recovery or workers.
+func NewPaused(cfg Config) *Dispatcher {
 	if cfg.Workers < 1 {
 		cfg.Workers = 4
 	}
@@ -171,94 +178,125 @@ func New(cfg Config) *Dispatcher {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &Dispatcher{cfg: cfg, wake: make(chan struct{}, 1), ctx: ctx, cancel: cancel, activeReceives: make(map[int64]int)}
-	d.recoverRuns()
-	if d.enabled() {
-		d.wg.Add(1)
-		go d.eventLoop()
-	}
-	if d.enabled() {
-		for i := 0; i < cfg.Workers; i++ {
-			d.wg.Add(1)
-			go d.worker()
-		}
-	}
 	return d
 }
 
-// Interrupted executions may have had external effects and must not be replayed.
-func (d *Dispatcher) recoverRuns() {
+// Start retries recovery before permitting any claims.
+func (d *Dispatcher) Start() {
+	d.startOnce.Do(d.start)
+}
+
+func (d *Dispatcher) start() {
 	if !d.enabled() {
 		return
 	}
+	err := d.recoverRuns()
+	if err == nil {
+		d.startWorkers()
+		return
+	}
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		for err != nil {
+			log.Printf("drydock: recovery failed: %v", err)
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+			err = d.recoverRuns()
+		}
+		d.startWorkers()
+	}()
+}
+
+func (d *Dispatcher) startWorkers() {
+	d.wg.Add(1)
+	go d.eventLoop()
+	for i := 0; i < d.cfg.Workers; i++ {
+		d.wg.Add(1)
+		go d.worker()
+	}
+}
+
+// Interrupted executions may have had external effects and must not be replayed.
+func (d *Dispatcher) recoverRuns() error {
+	if !d.enabled() {
+		return nil
+	}
 	rows, err := d.cfg.Store.DB.Query(`SELECT w.id FROM workflow_runs w WHERE w.status!='completed' AND (w.status='in_progress' OR EXISTS (SELECT 1 FROM workflow_jobs j WHERE j.workflow_run_id=w.id AND j.status='in_progress') OR EXISTS (SELECT 1 FROM check_runs c WHERE c.id=w.check_run_id AND c.status='in_progress'))`)
 	if err != nil {
-		return
+		return err
 	}
 	var interrupted []int64
 	for rows.Next() {
 		var id int64
-		if rows.Scan(&id) != nil {
+		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return
+			return err
 		}
 		interrupted = append(interrupted, id)
 	}
 	err = rows.Err()
-	rows.Close()
+	closeErr := rows.Close()
 	if err != nil {
-		return
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	if len(interrupted) > 0 {
-		if os.MkdirAll(filepath.Join(d.cfg.DataDir, "logs"), 0700) != nil {
-			return
+		if err := os.MkdirAll(filepath.Join(d.cfg.DataDir, "logs"), 0700); err != nil {
+			return err
 		}
 	}
 	for _, id := range interrupted {
 		path := filepath.Join(d.cfg.DataDir, "logs", fmt.Sprintf("run-%d.log", id))
 		f, e := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 		if e != nil {
-			return
+			return e
 		}
 		_, e = f.WriteString("\nInterrupted by server shutdown\n")
-		f.Close()
+		closeErr := f.Close()
 		if e != nil {
-			return
+			return e
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 	}
 	tx, err := d.cfg.Store.DB.Begin()
 	if err != nil {
-		return
+		return err
 	}
 	defer tx.Rollback()
 	// Repair records from older non-atomic completion updates.
 	_, err = tx.Exec(`UPDATE workflow_jobs SET status='completed',conclusion=(SELECT conclusion FROM workflow_runs WHERE id=workflow_run_id),log_path=(SELECT log_path FROM workflow_runs WHERE id=workflow_run_id),completed_at=(SELECT completed_at FROM workflow_runs WHERE id=workflow_run_id),updated_at=? WHERE status!='completed' AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE status='completed')`, now())
 	if err != nil {
-		return
+		return err
 	}
 	_, err = tx.Exec(`UPDATE check_runs SET status='completed',conclusion=(SELECT conclusion FROM workflow_runs WHERE check_run_id=check_runs.id),completed_at=(SELECT completed_at FROM workflow_runs WHERE check_run_id=check_runs.id),updated_at=? WHERE status!='completed' AND id IN (SELECT check_run_id FROM workflow_runs WHERE status='completed' AND check_run_id>0)`, now())
 	if err != nil {
-		return
+		return err
 	}
 	t := now()
 	for _, id := range interrupted {
 		path := filepath.Join(d.cfg.DataDir, "logs", fmt.Sprintf("run-%d.log", id))
 		_, err = tx.Exec(`UPDATE check_runs SET status='completed',conclusion='failure',completed_at=?,updated_at=?,output_summary='Interrupted by server shutdown' WHERE id=(SELECT check_run_id FROM workflow_runs WHERE id=?)`, t, t, id)
 		if err != nil {
-			return
+			return err
 		}
 		_, err = tx.Exec(`UPDATE workflow_jobs SET status='completed',conclusion='failure',log_path=?,completed_at=?,updated_at=? WHERE workflow_run_id=?`, path, t, t, id)
 		if err != nil {
-			return
+			return err
 		}
 		_, err = tx.Exec(`UPDATE workflow_runs SET status='completed',conclusion='failure',log_path=?,completed_at=?,updated_at=? WHERE id=?`, path, t, t, id)
 		if err != nil {
-			return
+			return err
 		}
 	}
-	if err = tx.Commit(); err != nil {
-		log.Printf("drydock: recovery commit failed: %v", err)
-	}
-
+	return tx.Commit()
 }
 
 func (d *Dispatcher) Close() {
