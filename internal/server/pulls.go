@@ -440,16 +440,17 @@ func (s *Server) pullItem(w http.ResponseWriter, r *http.Request, repo store.Rep
 }
 
 type pullFile struct {
-	SHA         string `json:"sha"`
-	Filename    string `json:"filename"`
-	Status      string `json:"status"`
-	Additions   int    `json:"additions"`
-	Deletions   int    `json:"deletions"`
-	Changes     int    `json:"changes"`
-	BlobURL     string `json:"blob_url"`
-	RawURL      string `json:"raw_url"`
-	ContentsURL string `json:"contents_url"`
-	Patch       string `json:"patch,omitempty"`
+	SHA              string `json:"sha"`
+	Filename         string `json:"filename"`
+	PreviousFilename string `json:"previous_filename,omitempty"`
+	Status           string `json:"status"`
+	Additions        int    `json:"additions"`
+	Deletions        int    `json:"deletions"`
+	Changes          int    `json:"changes"`
+	BlobURL          string `json:"blob_url"`
+	RawURL           string `json:"raw_url"`
+	ContentsURL      string `json:"contents_url"`
+	Patch            string `json:"patch,omitempty"`
 }
 
 // diffRange picks the merge base so files reflect the pull request only.
@@ -516,34 +517,19 @@ func (s *Server) pullFiles(w http.ResponseWriter, r *http.Request, owner, name s
 		handleError(w, err)
 		return
 	}
-	out, err := s.git.Run(r.Context(), owner, name, "diff", "--numstat", base, head, "--")
+	out, err := s.git.Run(r.Context(), owner, name, "diff", "--numstat", "-z", base, head, "--")
 	if err != nil {
 		handleError(w, err)
 		return
 	}
-	statuses, _ := s.git.Run(r.Context(), owner, name, "diff", "--name-status", base, head, "--")
-	statusByPath := map[string]string{}
-	for _, line := range strings.Split(strings.TrimSuffix(string(statuses), "\n"), "\n") {
-		fields := strings.SplitN(line, "\t", 3)
-		if len(fields) >= 2 {
-			statusByPath[fields[len(fields)-1]] = fields[0]
-		}
-	}
+	statuses, _ := s.git.Run(r.Context(), owner, name, "diff", "--name-status", "-z", base, head, "--")
+	statusByPath := parseNameStatusZ(statuses)
 	_, origin := apiOrigins(r)
 	repoURL := apiRoot(r, owner, name)
 	files := []pullFile{}
-	for _, line := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
-		if line == "" {
-			continue
-		}
-		fields := strings.SplitN(line, "\t", 3)
-		if len(fields) != 3 {
-			continue
-		}
-		additions, _ := strconv.Atoi(fields[0])
-		deletions, _ := strconv.Atoi(fields[1])
-		file := pullFile{Filename: fields[2], Additions: additions, Deletions: deletions, Changes: additions + deletions, Status: "modified"}
-		if st, ok := statusByPath[file.Filename]; ok {
+	for _, entry := range parseNumstatZ(out) {
+		file := pullFile{Filename: entry.path, PreviousFilename: entry.previous, Additions: entry.additions, Deletions: entry.deletions, Changes: entry.additions + entry.deletions, Status: "modified"}
+		if st, ok := statusByPath[diffKey(entry.previous, entry.path)]; ok {
 			switch st[0] {
 			case 'A':
 				file.Status = "added"
@@ -553,7 +539,11 @@ func (s *Server) pullFiles(w http.ResponseWriter, r *http.Request, owner, name s
 				file.Status = "renamed"
 			}
 		}
-		if raw, err := s.git.Run(r.Context(), owner, name, "diff", "--unified=3", base, head, "--", ":(literal)"+file.Filename); err == nil {
+		args := []string{"diff", "--unified=3", base, head, "--", ":(literal)" + file.Filename}
+		if file.PreviousFilename != "" {
+			args = append(args, ":(literal)"+file.PreviousFilename)
+		}
+		if raw, err := s.git.Run(r.Context(), owner, name, args...); err == nil {
 			patch := string(raw)
 			if len(patch) > 10000 {
 				patch = patch[:10000] + "\n[patch truncated]"
@@ -569,6 +559,89 @@ func (s *Server) pullFiles(w http.ResponseWriter, r *http.Request, owner, name s
 		files = append(files, file)
 	}
 	reply(w, 200, files)
+}
+
+// numstatEntry is one record of `git diff --numstat -z`: the line counts and
+// the destination path, plus the source path when the record is a rename.
+type numstatEntry struct {
+	additions int
+	deletions int
+	path      string
+	previous  string
+}
+
+// nulFields splits NUL-delimited git output, dropping the trailing terminator.
+func nulFields(out []byte) []string {
+	fields := strings.Split(string(out), "\x00")
+	if n := len(fields); n > 0 && fields[n-1] == "" {
+		fields = fields[:n-1]
+	}
+	return fields
+}
+
+// diffKey identifies a file in both numstat and name-status output. Renames
+// are keyed by source and destination so the two records can be joined.
+func diffKey(previous, path string) string {
+	if previous == "" {
+		return path
+	}
+	return previous + "\x00" + path
+}
+
+// parseNumstatZ reads `git diff --numstat -z`. A plain record is
+// "<add>\t<del>\t<path>", while a rename record leaves the path field empty and
+// follows it with the source and destination paths as separate NUL-terminated
+// records. Reading records instead of lines keeps tabs and newlines in paths
+// out of the field separator.
+func parseNumstatZ(out []byte) []numstatEntry {
+	fields := nulFields(out)
+	entries := []numstatEntry{}
+	for i := 0; i < len(fields); i++ {
+		parts := strings.SplitN(fields[i], "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		additions, _ := strconv.Atoi(parts[0])
+		deletions, _ := strconv.Atoi(parts[1])
+		entry := numstatEntry{additions: additions, deletions: deletions, path: parts[2]}
+		if entry.path == "" {
+			if i+2 >= len(fields) {
+				break
+			}
+			entry.previous, entry.path = fields[i+1], fields[i+2]
+			i += 2
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+// parseNameStatusZ reads `git diff --name-status -z` into a map keyed by
+// diffKey. Rename and copy records carry status, source and destination as
+// three NUL-terminated records; every other record carries status and path.
+func parseNameStatusZ(out []byte) map[string]string {
+	fields := nulFields(out)
+	byPath := map[string]string{}
+	for i := 0; i < len(fields); i++ {
+		status := fields[i]
+		if status == "" {
+			continue
+		}
+		if status[0] == 'R' || status[0] == 'C' {
+			if i+2 >= len(fields) {
+				break
+			}
+			byPath[diffKey(fields[i+1], fields[i+2])] = status
+			i += 2
+			continue
+		}
+		if i+1 >= len(fields) {
+			break
+		}
+		byPath[fields[i+1]] = status
+		i++
+	}
+	return byPath
 }
 
 type pullReview struct {

@@ -298,6 +298,53 @@ func TestPullRequestLifecycle(t *testing.T) {
 	}
 }
 
+func TestPullFilesRenameAndQuotedPaths(t *testing.T) {
+	f := newPullFixture(t)
+	tabName := "tab\tname.txt"
+	// The tab-named file has to exist on the base branch so the feature can
+	// modify it rather than add it.
+	testGit(t, f.work, "checkout", "main")
+	if err := os.WriteFile(filepath.Join(f.work, tabName), []byte("one\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, f.work, "add", "--", tabName)
+	testGit(t, f.work, "commit", "-m", "add tab file")
+	testGit(t, f.work, "push", "origin", "main")
+
+	testGit(t, f.work, "checkout", "-b", "paths")
+	testGit(t, f.work, "mv", "file.txt", "renamed.txt")
+	if err := os.WriteFile(filepath.Join(f.work, tabName), []byte("one\ntwo\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, f.work, "add", "--", tabName)
+	testGit(t, f.work, "commit", "-m", "rename and edit quoted path")
+	testGit(t, f.work, "push", "origin", "paths")
+
+	var pr pullRequest
+	if err := json.Unmarshal(f.request("POST", "/repos/acme/demo/pulls", `{"title":"paths","head":"acme:paths","base":"main"}`, 201), &pr); err != nil {
+		t.Fatal(err)
+	}
+	var files []pullFile
+	if err := json.Unmarshal(f.request("GET", "/repos/acme/demo/pulls/"+strconv.FormatInt(pr.Number, 10)+"/files", "", 200), &files); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]pullFile{}
+	for _, file := range files {
+		byName[file.Filename] = file
+	}
+	if len(files) != 2 {
+		t.Fatalf("files: %+v", files)
+	}
+	renamed, ok := byName["renamed.txt"]
+	if !ok || renamed.Status != "renamed" || renamed.PreviousFilename != "file.txt" || !strings.Contains(renamed.Patch, "rename to renamed.txt") {
+		t.Fatalf("rename: %+v", files)
+	}
+	tabbed, ok := byName[tabName]
+	if !ok || tabbed.Status != "modified" || tabbed.Additions != 1 || !strings.Contains(tabbed.Patch, "+two") {
+		t.Fatalf("tab file: %+v", files)
+	}
+}
+
 func TestMergeRefsPinnedHead(t *testing.T) {
 	f := newPullFixture(t)
 	s := New(f.db, "secret", "alice")
