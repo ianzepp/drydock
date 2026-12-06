@@ -299,15 +299,18 @@ func (d *Dispatcher) reconcileRepo(ctx context.Context, repoID int64, owner, nam
 }
 
 func (d *Dispatcher) branchHeads(ctx context.Context, owner, name string) (map[string]string, error) {
-	out, err := d.cfg.Git.Run(ctx, owner, name, "for-each-ref", "--format=%(refname:short)%00%(objectname)", "--", "refs/heads/")
+	out, err := d.cfg.Git.Run(ctx, owner, name, "for-each-ref", "--format=%(refname)%00%(objectname)", "--", "refs/heads/")
 	if err != nil {
 		return nil, err
 	}
 	heads := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
 		parts := strings.SplitN(line, "\x00", 2)
-		if len(parts) == 2 && gitstore.ValidRef(parts[0]) && validSHA(parts[1]) {
-			heads[parts[0]] = parts[1]
+		if len(parts) == 2 && strings.HasPrefix(parts[0], "refs/heads/") && validSHA(parts[1]) {
+			branch := strings.TrimPrefix(parts[0], "refs/heads/")
+			if gitstore.ValidRef(branch) {
+				heads[branch] = parts[1]
+			}
 		}
 	}
 	return heads, nil
