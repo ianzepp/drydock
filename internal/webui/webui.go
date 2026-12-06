@@ -18,6 +18,11 @@ import (
 // File is a changed file and its textual patch.
 type File struct{ Filename, Status, Patch string }
 
+// ErrDiffUnavailable reports that a pull request's diff cannot be produced,
+// for example after its base branch is deleted, while the rest of the pull
+// request record stays readable.
+var ErrDiffUnavailable = errors.New("diff unavailable")
+
 // Backend supplies data already subject to the API's git and log safety checks.
 type Backend interface {
 	Files(*http.Request, store.Repo, int64) ([]File, error)
@@ -358,10 +363,13 @@ func (h Handler) pull(r *http.Request, repo store.Repo, n int64, p *page) error 
 		return err
 	}
 	files, err := h.Backend.Files(r, repo, n)
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrDiffUnavailable) {
 		return err
 	}
 	s := section{Title: "Changed files"}
+	if err != nil {
+		s.Items = append(s.Items, item{Title: "Diff unavailable", Body: "The diff for this pull request cannot be produced, usually because its base branch was deleted. The pull request metadata, checks and discussion remain available."})
+	}
 	for _, f := range files {
 		s.Items = append(s.Items, item{Title: f.Filename, State: f.Status, Body: f.Patch})
 	}

@@ -129,6 +129,25 @@ func TestWebUIBrowseAndEscape(t *testing.T) {
 	f.request("GET", "/ui/acme/missing/issues", "", 404)
 }
 
+func TestWebUIPullDetailWithoutBaseBranch(t *testing.T) {
+	f := newPullFixture(t)
+	testGit(t, f.work, "branch", "staging", "main")
+	testGit(t, f.work, "push", "origin", "staging")
+	f.request("POST", "/repos/acme/demo/pulls", `{"title":"orphaned base","body":"pull body survives","head":"feature","base":"staging"}`, 201)
+	f.request("POST", "/repos/acme/demo/issues/1/comments", `{"body":"discussion survives"}`, 201)
+	f.request("POST", "/repos/acme/demo/pulls/1/reviews", `{"event":"APPROVE","body":"review survives"}`, 201)
+	f.request("POST", "/repos/acme/demo/commits/"+f.feat+"/check-runs", `{"name":"build survives","status":"completed","conclusion":"success"}`, 201)
+	// Deleting the base ref leaves the pull request record readable but its diff unavailable.
+	testGit(t, f.bare, "update-ref", "-d", "refs/heads/staging")
+
+	b := string(f.request("GET", "/ui/acme/demo/pulls/1", "", 200))
+	for _, want := range []string{"orphaned base", "pull body survives", "build survives", "review survives", "discussion survives", "Changed files", "Diff unavailable"} {
+		if !strings.Contains(b, want) {
+			t.Errorf("missing %q: %s", want, b)
+		}
+	}
+}
+
 func TestWebUILabelFilterCaseInsensitive(t *testing.T) {
 	f := newPullFixture(t)
 	f.request("POST", "/repos/acme/demo/issues", `{"title":"mixed case"}`, 201)
