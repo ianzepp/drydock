@@ -281,6 +281,21 @@ func TestPullRequestLifecycle(t *testing.T) {
 		t.Fatalf("issue not closed: %+v", closed)
 	}
 	f.request("GET", "/repos/acme/demo/branches/feature", "", 404)
+	// The reviewed commit must survive maintenance even without its branch.
+	beforePrune := f.request("GET", "/repos/acme/demo/pulls/2/files", "", 200)
+	testGit(t, f.bare, "reflog", "expire", "--expire=now", "--all")
+	testGit(t, f.bare, "gc", "--prune=now")
+	afterPrune := f.request("GET", "/repos/acme/demo/pulls/2/files", "", 200)
+	if string(afterPrune) != string(beforePrune) {
+		t.Fatalf("files changed after pruning: before %s, after %s", beforePrune, afterPrune)
+	}
+	var prunedFiles []pullFile
+	if err := json.Unmarshal(afterPrune, &prunedFiles); err != nil {
+		t.Fatal(err)
+	}
+	if len(prunedFiles) != 1 || prunedFiles[0].Filename != "other.txt" || !strings.Contains(prunedFiles[0].Patch, "+two") {
+		t.Fatalf("files after pruning: %+v", prunedFiles)
+	}
 	// Recreating the deleted branch must not change the merged review snapshot.
 	testGit(t, f.bare, "update-ref", "refs/heads/feature", f.conf)
 	if err := json.Unmarshal(f.request("GET", "/repos/acme/demo/pulls/2", "", 200), &got); err != nil {
@@ -313,6 +328,9 @@ func TestMergeRefsPinnedHead(t *testing.T) {
 	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got != baseSHA {
 		t.Fatalf("base advanced on head mismatch: %s", got)
 	}
+	if out := testGit(t, f.bare, "for-each-ref", "--format=%(refname)", "refs/drydock/merged-heads"); out != "" {
+		t.Fatalf("retention ref created on failed transaction: %s", out)
+	}
 
 	// A concurrent base push aborts too, and the head stays put.
 	if err := s.updateMergeRefs(ctx, "acme", "demo", "main", f.conf, newSHA, "feature", headSHA); !errors.Is(err, errBaseModified) {
@@ -321,6 +339,17 @@ func TestMergeRefsPinnedHead(t *testing.T) {
 	if got := testGit(t, f.bare, "rev-parse", "refs/heads/feature"); got != headSHA {
 		t.Fatalf("head moved on base mismatch: %s", got)
 	}
+
+	// A conflicting internal ref must not allow the base to advance.
+	blocker := "refs/drydock/merged-heads/" + headSHA + "/blocker"
+	testGit(t, f.bare, "update-ref", blocker, headSHA)
+	if err := s.updateMergeRefs(ctx, "acme", "demo", "main", baseSHA, newSHA, "feature", headSHA); err == nil || errors.Is(err, errBaseModified) || errors.Is(err, errHeadModified) {
+		t.Fatalf("retention failure: %v", err)
+	}
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got != baseSHA {
+		t.Fatalf("base advanced on retention failure: %s", got)
+	}
+	testGit(t, f.bare, "update-ref", "-d", blocker)
 
 	// Matching values advance the base and pin the head without moving it.
 	if err := s.updateMergeRefs(ctx, "acme", "demo", "main", baseSHA, newSHA, "feature", headSHA); err != nil {
@@ -331,6 +360,9 @@ func TestMergeRefsPinnedHead(t *testing.T) {
 	}
 	if got := testGit(t, f.bare, "rev-parse", "refs/heads/feature"); got != headSHA {
 		t.Fatalf("head moved: %s", got)
+	}
+	if got := testGit(t, f.bare, "rev-parse", "refs/drydock/merged-heads/"+headSHA); got != headSHA {
+		t.Fatalf("retained head: %s", got)
 	}
 
 	// Rewind only fires while the base still sits at the squash commit.
