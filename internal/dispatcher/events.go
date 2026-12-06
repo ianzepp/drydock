@@ -273,15 +273,14 @@ func (d *Dispatcher) reconcileRepo(ctx context.Context, repoID int64, owner, nam
 		if h.sha == "" {
 			continue
 		}
-		res, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO observed_pull_heads(pull_id,sha) VALUES(?,?)`, h.id, h.sha)
+		// The details row tracks the last reconciled head. Update it and enqueue
+		// the event in the same transaction so retries cannot duplicate a transition.
+		res, e := tx.ExecContext(ctx, `UPDATE pull_request_details SET head_sha=? WHERE pull_request_id=? AND head_sha<>?`, h.sha, h.id, h.sha)
 		if e != nil {
 			return
 		}
 		n, e := res.RowsAffected()
 		if e != nil {
-			return
-		}
-		if _, e = tx.ExecContext(ctx, `UPDATE pull_request_details SET head_sha=? WHERE pull_request_id=?`, h.sha, h.id); e != nil {
 			return
 		}
 		if n > 0 {
