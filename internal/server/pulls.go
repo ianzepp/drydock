@@ -969,6 +969,9 @@ func (s *Server) updateMergeRefs(ctx context.Context, owner, name, baseRef, base
 	if headRef != baseRef {
 		stdin += fmt.Sprintf("update refs/heads/%s %s %s\n", headRef, headSHA, headSHA)
 	}
+	// A content-addressed ref is safe to reuse across pull requests and retries.
+	// Create it atomically with the branch updates, before branch deletion.
+	stdin += fmt.Sprintf("update refs/drydock/merged-heads/%s %s\n", headSHA, headSHA)
 	if _, err := s.git.RunInput(ctx, owner, name, stdin, nil, "update-ref", "--stdin"); err != nil {
 		// A canceled subprocess may have committed the transaction before it
 		// was killed. Let the caller attempt the compare-and-swap rewind.
@@ -980,7 +983,10 @@ func (s *Server) updateMergeRefs(ctx context.Context, owner, name, baseRef, base
 			if headRef != baseRef && strings.Contains(stderr, "refs/heads/"+headRef) {
 				return errHeadModified
 			}
-			return errBaseModified
+			if strings.Contains(stderr, "refs/heads/"+baseRef) {
+				return errBaseModified
+			}
+			return err
 		}
 		return err
 	}
