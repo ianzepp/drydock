@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -334,9 +335,6 @@ func (s *Server) createPull(w http.ResponseWriter, r *http.Request, repo store.R
 	}
 	if err == nil {
 		_, err = tx.Exec(`INSERT INTO event_outbox(repo_id,kind,subject_id,head_ref,head_sha) VALUES(?,'pull_open',?,?,?)`, repo.ID, id, head, headSHA)
-		if err == nil {
-			_, err = tx.Exec(`INSERT OR IGNORE INTO observed_pull_heads(pull_id,sha) VALUES(?,?)`, id, headSHA)
-		}
 	}
 	if err == nil {
 		err = tx.Commit()
@@ -908,7 +906,18 @@ func (s *Server) mergePull(w http.ResponseWriter, r *http.Request, owner, name s
 		}
 	}()
 	if err == nil {
-		_, err = tx.Exec(`UPDATE pull_requests SET state='closed' WHERE id=?`, v.ID)
+		// The first write acquires SQLite's write lock before checking the
+		// state and target, serializing this decision with PATCH.
+		var result sql.Result
+		result, err = tx.Exec(`UPDATE pull_requests SET state='closed' WHERE id=? AND state='open' AND EXISTS (SELECT 1 FROM pull_request_details WHERE pull_request_id=? AND merged=0 AND base_ref=?)`, v.ID, v.ID, v.Base.Ref)
+		if err == nil {
+			var affected int64
+			affected, err = result.RowsAffected()
+			if err == nil && affected == 0 {
+				message(w, 405, "Pull Request is not mergeable")
+				return
+			}
+		}
 	}
 	if err == nil {
 		_, err = tx.Exec(`UPDATE pull_request_details SET merged=1,merged_at=?,merge_commit_sha=?,head_sha=? WHERE pull_request_id=?`, mergedAt, newSHA, headSHA, v.ID)

@@ -456,3 +456,67 @@ func TestMergeCanceledAfterRefTransaction(t *testing.T) {
 		t.Fatalf("pull mutated: %+v", pr)
 	}
 }
+
+func TestMergeRejectsConcurrentPullChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name, patch string
+	}{
+		{"close", `{"state":"closed"}`},
+		{"retarget", `{"base":"conflict"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPullFixture(t)
+			f.request("POST", "/repos/acme/demo/pulls", `{"title":"Feature","head":"feature","base":"main"}`, 201)
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			marker, release := filepath.Join(dir, "paused"), filepath.Join(dir, "release")
+			script := "#!/bin/sh\ncase \" $* \" in\n *' commit-tree '*)\n  : > " + strconv.Quote(marker) + "\n  while [ ! -f " + strconv.Quote(release) + " ]; do sleep 0.01; done;;\nesac\nexec " + strconv.Quote(realGit) + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			defer os.WriteFile(release, nil, 0600)
+			req := httptest.NewRequest(http.MethodPut, "/repos/acme/demo/pulls/1/merge", strings.NewReader(`{"merge_method":"squash"}`))
+			req.Header.Set("Authorization", "Bearer secret")
+			recorder := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() { New(f.db, "secret", "alice").ServeHTTP(recorder, req); close(done) }()
+			deadline := time.After(10 * time.Second)
+			for {
+				if _, err := os.Stat(marker); err == nil {
+					break
+				}
+				select {
+				case <-done:
+					t.Fatal("merge exited before squash preparation")
+				case <-deadline:
+					t.Fatal("timed out waiting for merge")
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			f.request("PATCH", "/repos/acme/demo/pulls/1", tc.patch, 200)
+			before := f.request("GET", "/repos/acme/demo/pulls/1", "", 200)
+			refs := testGit(t, f.bare, "show-ref")
+			if err := os.WriteFile(release, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("merge did not finish")
+			}
+			if recorder.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("merge status %d: %s", recorder.Code, recorder.Body.String())
+			}
+			if after := f.request("GET", "/repos/acme/demo/pulls/1", "", 200); string(after) != string(before) {
+				t.Fatalf("pull changed: before %s after %s", before, after)
+			}
+			if after := testGit(t, f.bare, "show-ref"); after != refs {
+				t.Fatalf("refs changed: before %s after %s", refs, after)
+			}
+		})
+	}
+}
