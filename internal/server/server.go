@@ -235,7 +235,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if len(parts) == 5 && parts[3] == "check-runs" && r.Method == http.MethodPatch {
+		if len(parts) == 5 && parts[3] == "check-runs" && (r.Method == http.MethodGet || r.Method == http.MethodPatch) {
 			s.checkRunItem(w, r, owner, name, parts[4])
 			return
 		}

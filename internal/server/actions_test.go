@@ -866,4 +866,24 @@ func TestActionJobCheckRunURLUsesRunCheckRunID(t *testing.T) {
 	if got, want := jobs.Jobs[0].CheckRunURL, root+"/check-runs/"+itoa(checkID); got != want {
 		t.Fatalf("check_run_url = %q, want %q (job %d, check run %d)", got, want, jobID, checkID)
 	}
+	req, err := http.NewRequest(http.MethodGet, jobs.Jobs[0].CheckRunURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	res, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s: %d want 200", jobs.Jobs[0].CheckRunURL, res.StatusCode)
+	}
+	var linked checkRun
+	if err := json.NewDecoder(res.Body).Decode(&linked); err != nil {
+		t.Fatal(err)
+	}
+	if linked.ID != checkID || linked.Name != "check" {
+		t.Fatalf("GET %s: id %d name %q, want id %d name %q", jobs.Jobs[0].CheckRunURL, linked.ID, linked.Name, checkID, "check")
+	}
 }
