@@ -359,8 +359,22 @@ func (s *Server) pullItem(w http.ResponseWriter, r *http.Request, repo store.Rep
 			return
 		}
 		tx, err := s.store.DB.BeginTx(r.Context(), nil)
+		if err != nil {
+			handleError(w, err)
+			return
+		}
+		defer tx.Rollback()
+		// Serialize the state read with other pull and issue mutations.
+		_, err = tx.Exec(`UPDATE pull_requests SET title=title WHERE id=?`, v.ID)
+		var old string
+		if err == nil {
+			err = tx.QueryRow(`SELECT state FROM pull_requests WHERE id=?`, v.ID).Scan(&old)
+		}
 		if err == nil {
 			_, err = tx.Exec(`UPDATE pull_requests SET title=COALESCE(?,title),body=COALESCE(?,body),state=COALESCE(?,state) WHERE id=?`, in.Title, in.Body, in.State, v.ID)
+		}
+		if err == nil {
+			err = updatePullStateReason(tx, v.ID, old, in.State, optionalString{})
 		}
 		if err == nil && in.Base != nil {
 			_, err = tx.Exec(`UPDATE pull_request_details SET base_ref=? WHERE pull_request_id=?`, *in.Base, v.ID)

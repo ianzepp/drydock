@@ -601,3 +601,37 @@ func TestPatchPullThroughIssues(t *testing.T) {
 	}
 	a.call("PATCH", "/repos/acme/other/issues/2", `{"title":"bad"}`, 404)
 }
+
+func TestPullStateReasonAcrossPatchEndpoints(t *testing.T) {
+	a, db := newIssueAPI(t)
+	repo, err := db.Repo(t.Context(), "acme", "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = db.CreateNumbered(t.Context(), repo.ID, "pull_request", "pull"); err != nil {
+		t.Fatal(err)
+	}
+	issue := "/repos/acme/demo/issues/1"
+	pull := "/repos/acme/demo/pulls/1"
+	check := func(state, reason string) {
+		t.Helper()
+		v := obj(a.call("GET", issue, "", 200))
+		if v["state"] != state || v["state_reason"] != reason {
+			t.Fatalf("state/reason: %v", v)
+		}
+	}
+	a.call("PATCH", issue, `{"state":"closed","state_reason":"not_planned"}`, 200)
+	check("closed", "not_planned")
+	a.call("PATCH", pull, `{"title":"unchanged state"}`, 200)
+	a.call("PATCH", pull, `{"state":"closed"}`, 200)
+	check("closed", "not_planned")
+	// An error after the state update must roll back both state and reason.
+	a.call("PATCH", pull, `{"state":"open","labels":["missing"]}`, 404)
+	check("closed", "not_planned")
+	a.call("PATCH", pull, `{"state":"open"}`, 200)
+	check("open", "reopened")
+	a.call("PATCH", pull, `{"state":"closed"}`, 200)
+	check("closed", "completed")
+	a.call("PATCH", issue, `{"state":"open"}`, 200)
+	check("open", "reopened")
+}
