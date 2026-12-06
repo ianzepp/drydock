@@ -1,42 +1,114 @@
-# Repo-level model overrides (inherits runner providers/tiers/roles for everything else).
+# Per-repo model policy (Balanced profile: compiler / orchestration control plane).
+# Inherits Hub control-plane `[providers.*]` caps/holds, `[flows]`, and tier-bound `[[roles]]`
+# (`ceo`/`cto` -> t0, `pr-review` -> t1, `faber-idiom-review` -> t2, `radix-idiom-review`/`corpus` -> t3).
 inherit_runner = true
 
-[[roles]]
-name = "ceo"
+[[models]]
+tier = "t0"
+order = 1
+provider = "codex"
+route = "codex"
+model = "gpt-6.2-sol"
+alias = "sol"
+reasoning = "medium"
+max_slots = 4
+budget_min = 40
+enabled = true
+
+[[models]]
+tier = "t0"
+order = 2
+provider = "zai"
+route = "zai"
+model = "glm-5.4"
+reasoning = "max"
+budget_min = 45
+enabled = true
+
+[[models]]
+tier = "t1"
 order = 1
 provider = "codex"
 route = "codex"
 model = "gpt-6.1-terra"
+alias = "terra"
 reasoning = "medium"
-budget_min = 25
-enabled = true
-
-[[roles]]
-name = "ceo"
-order = 2
-provider = "zai"
-route = "zai"
-model = "glm-5.3"
-reasoning = "high"
+max_slots = 12
 budget_min = 30
 enabled = true
 
-[[roles]]
-name = "cto"
-order = 1
-provider = "codex"
-route = "codex"
-model = "gpt-6.1-sol"
-reasoning = "medium"
-budget_min = 20
-enabled = true
-
-[[roles]]
-name = "cto"
+[[models]]
+tier = "t1"
 order = 2
 provider = "zai"
 route = "zai"
-model = "glm-5.3"
+model = "glm-5.4"
 reasoning = "high"
+budget_min = 45
+enabled = true
+
+[[models]]
+tier = "t2"
+order = 1
+provider = "codex"
+route = "codex"
+model = "gpt-6.1-terra"
+reasoning = "low"
+max_slots = 4
+budget_min = 30
+enabled = true
+
+[[models]]
+tier = "t2"
+order = 2
+provider = "opencode-go"
+route = "opencode-go"
+model = "deepseek-v4.1-flash"
+alias = "default"
+reasoning = ""
+max_slots = 10
+budget_min = 30
+enabled = true
+
+[[models]]
+tier = "t2"
+order = 3
+provider = "zai"
+route = "zai"
+model = "glm-5.3-flash"
+reasoning = "max"
+budget_min = 30
+enabled = true
+
+[[models]]
+tier = "t3"
+order = 1
+provider = "codex"
+route = "codex"
+model = "gpt-6-luna"
+reasoning = "low"
+max_slots = 4
 budget_min = 25
+enabled = true
+
+[[models]]
+tier = "t3"
+order = 2
+provider = "zai"
+route = "zai"
+model = "glm-5.3-flash"
+reasoning = "max"
+max_slots = 5
+budget_min = 30
+enabled = true
+
+[[models]]
+tier = "t3"
+order = 3
+provider = "pepper"
+route = "pepper"
+model = "qwen4-35b-a3b"
+reasoning = "low"
+max_slots = 4
+budget_min = 30
 enabled = true
