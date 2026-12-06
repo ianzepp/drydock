@@ -565,6 +565,14 @@ func (s *Server) issueItem(w http.ResponseWriter, r *http.Request, id int64) {
 	reply(w, 200, v)
 }
 
+func updatePullStateReason(tx *sql.Tx, id int64, old string, state *string, reason optionalString) error {
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO pull_issue_details(pull_request_id) VALUES(?)`, id); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE pull_issue_details SET state_reason=CASE WHEN ? THEN ? WHEN ?='closed' AND ?!='closed' THEN 'completed' WHEN ?='open' AND ?!='open' THEN 'reopened' ELSE state_reason END WHERE pull_request_id=?`, reason.Set, reason.Value, state, old, state, old, id)
+	return err
+}
+
 func (s *Server) pullIssuePatch(w http.ResponseWriter, r *http.Request, repo, id int64) {
 	var in issueInput
 	if !decode(w, r, &in) {
@@ -594,10 +602,7 @@ func (s *Server) pullIssuePatch(w http.ResponseWriter, r *http.Request, repo, id
 		_, err = tx.Exec(`UPDATE pull_requests SET title=COALESCE(?,title),body=COALESCE(?,body),state=COALESCE(?,state) WHERE id=? AND repo_id=?`, in.Title, in.Body, in.State, id, repo)
 	}
 	if err == nil {
-		_, err = tx.Exec(`INSERT OR IGNORE INTO pull_issue_details(pull_request_id) VALUES(?)`, id)
-	}
-	if err == nil {
-		_, err = tx.Exec(`UPDATE pull_issue_details SET state_reason=CASE WHEN ? THEN ? WHEN ?='closed' AND ?!='closed' THEN 'completed' WHEN ?='open' AND ?!='open' THEN 'reopened' ELSE state_reason END WHERE pull_request_id=?`, in.StateReason.Set, in.StateReason.Value, in.State, old, in.State, old, id)
+		err = updatePullStateReason(tx, id, old, in.State, in.StateReason)
 	}
 	if err == nil && in.Labels != nil {
 		_, err = tx.Exec(`DELETE FROM pull_request_labels WHERE pull_request_id=?`, id)
