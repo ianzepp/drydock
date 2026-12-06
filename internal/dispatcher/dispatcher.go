@@ -806,6 +806,17 @@ func (d *Dispatcher) environment(run runRow, workdir string) []string {
 }
 
 func (d *Dispatcher) complete(ctx context.Context, runID, jobID, checkRunID int64, conclusion, logPath, failure string, overrides ...string) {
+	// Give a process interrupted by shutdown a bounded chance to record its
+	// result. Attempts already in flight are canceled immediately by Close.
+	var cancel context.CancelFunc
+	if d.ctx.Err() != nil {
+		ctx, cancel = context.WithTimeout(ctx, time.Second)
+		defer cancel()
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(d.ctx, cancel)
+		defer func() { stop(); cancel() }()
+	}
 	t := now()
 	started, completed := "", t
 	if len(overrides) > 0 {
@@ -814,18 +825,40 @@ func (d *Dispatcher) complete(ctx context.Context, runID, jobID, checkRunID int6
 	if len(overrides) > 1 {
 		completed = overrides[1]
 	}
-	tx, err := d.cfg.Store.DB.BeginTx(ctx, nil)
+	for {
+		err := d.completeOnce(ctx, runID, jobID, checkRunID, conclusion, logPath, failure, started, completed, t)
+		if err == nil {
+			return
+		}
+		log.Printf("drydock: completion for run %d failed: %v", runID, err)
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
+}
+
+func (d *Dispatcher) completeOnce(ctx context.Context, runID, jobID, checkRunID int64, conclusion, logPath, failure, started, completed, t string) error {
+	conn, err := d.cfg.Store.DB.Conn(ctx)
 	if err != nil {
-		return
+		return err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `UPDATE workflow_runs SET status='completed',conclusion=?,log_path=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at) WHERE id=?`, conclusion, logPath, completed, t, started, runID)
 	if err != nil {
-		return
+		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE workflow_jobs SET status='completed',conclusion=?,log_path=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at) WHERE id=?`, conclusion, logPath, completed, t, started, jobID)
 	if err != nil {
-		return
+		return err
 	}
 	if checkRunID > 0 {
 		summary := ""
@@ -837,9 +870,21 @@ func (d *Dispatcher) complete(ctx context.Context, runID, jobID, checkRunID int6
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE check_runs SET status='completed',conclusion=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at),output_summary=? WHERE id=?`, conclusion, completed, t, started, summary, checkRunID)
 	}
-	if err == nil {
-		_ = tx.Commit()
+	if err != nil {
+		return err
 	}
+	if err = tx.Commit(); err != nil {
+		// A failed SQLite COMMIT can leave the transaction open. database/sql
+		// considers the Tx finished, so roll back on its pinned connection.
+		// Allow cleanup after cancellation, but do not hold shutdown indefinitely.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if _, rollbackErr := conn.ExecContext(cleanupCtx, `ROLLBACK`); rollbackErr != nil {
+			return fmt.Errorf("commit: %w (rollback: %v)", err, rollbackErr)
+		}
+		return err
+	}
+	return nil
 }
 
 // LogPathFor returns the persisted log path for a job, validating it stays under the data directory.
