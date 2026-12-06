@@ -192,7 +192,7 @@ func (h Handler) issues(r *http.Request, repo store.Repo, p *page) error {
 		return errInvalidState
 	}
 	p.Label = r.URL.Query().Get("label")
-	rows, err := h.Store.DB.QueryContext(r.Context(), `SELECT i.id,i.number,i.title,i.state,(SELECT count(*) FROM issue_dependencies WHERE issue_id=i.id) FROM issues i WHERE i.repo_id=? AND (?='all' OR i.state=?) AND (?='' OR EXISTS(SELECT 1 FROM issue_labels x JOIN labels l ON l.id=x.label_id WHERE x.issue_id=i.id AND l.name=?)) ORDER BY i.number DESC`, repo.ID, p.State, p.State, p.Label, p.Label)
+	rows, err := h.Store.DB.QueryContext(r.Context(), `SELECT i.id,i.number,i.title,i.state,(SELECT count(*) FROM issue_dependencies WHERE issue_id=i.id) FROM issues i WHERE i.repo_id=? AND (?='all' OR i.state=?) AND (?='' OR EXISTS(SELECT 1 FROM issue_labels x JOIN labels l ON l.id=x.label_id WHERE x.issue_id=i.id AND l.name=? COLLATE NOCASE)) ORDER BY i.number DESC`, repo.ID, p.State, p.State, p.Label, p.Label)
 	if err != nil {
 		return err
 	}

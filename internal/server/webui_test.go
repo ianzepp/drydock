@@ -129,6 +129,22 @@ func TestWebUIBrowseAndEscape(t *testing.T) {
 	f.request("GET", "/ui/acme/missing/issues", "", 404)
 }
 
+func TestWebUILabelFilterCaseInsensitive(t *testing.T) {
+	f := newPullFixture(t)
+	f.request("POST", "/repos/acme/demo/issues", `{"title":"mixed case"}`, 201)
+	f.request("POST", "/repos/acme/demo/labels", `{"name":"Needs:Human","color":"ffffff"}`, 201)
+	f.request("POST", "/repos/acme/demo/issues/1/labels", `{"labels":["Needs:Human"]}`, 200)
+	for _, label := range []string{"needs%3Ahuman", "NEEDS%3AHUMAN", "Needs%3AHuman"} {
+		b := string(f.request("GET", "/ui/acme/demo/issues?state=open&label="+label, "", 200))
+		if !strings.Contains(b, "mixed case") {
+			t.Fatalf("label filter %q did not match mixed-case stored label: %s", label, b)
+		}
+		if !strings.Contains(b, "Needs:Human") {
+			t.Fatalf("label filter %q omitted label badge: %s", label, b)
+		}
+	}
+}
+
 func TestWebUIAuthenticationAndReadOnly(t *testing.T) {
 	f := newPullFixture(t)
 	s := New(f.db, "secret")
