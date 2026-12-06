@@ -105,6 +105,45 @@ func TestProvisionExisting(t *testing.T) {
 	}
 }
 
+func TestProvisionExistingRejectsEmptyDirectory(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "drydock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.CreateRepo(ctx, "owner", "repo", false, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	g := New(dir)
+	path := g.Path("owner", "repo")
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	err = g.ProvisionExisting(ctx, db)
+	if err == nil {
+		t.Fatal("accepted an empty directory as a repository")
+	}
+	if !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "usable bare repository") {
+		t.Fatalf("error is not actionable: %v", err)
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("invalid path was overwritten: %v %v", entries, err)
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.ProvisionExisting(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	head, err := os.ReadFile(filepath.Join(path, "HEAD"))
+	if err != nil || string(head) != "ref: refs/heads/main\n" {
+		t.Fatalf("HEAD: %q %v", head, err)
+	}
+}
+
 func TestProvisionExistingInitFailureCanRetry(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
