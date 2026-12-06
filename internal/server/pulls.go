@@ -145,6 +145,24 @@ func (s *Server) pullRequest(r *http.Request, id int64) (pullRequest, error) {
 	}
 	v.Labels = []label{}
 	v.Assignees = []user{}
+	rows, e := s.store.DB.Query(`SELECT login FROM pull_issue_assignees WHERE pull_request_id=? ORDER BY login`, id)
+	if e != nil {
+		return v, e
+	}
+	for rows.Next() {
+		var u user
+		if e = rows.Scan(&u.Login); e != nil {
+			break
+		}
+		v.Assignees = append(v.Assignees, u)
+	}
+	if e == nil {
+		e = rows.Err()
+	}
+	rows.Close()
+	if e != nil {
+		return v, e
+	}
 	labelsForPull, e := labels(s.store.DB, `SELECT l.id,l.name,l.color,l.description FROM labels l JOIN pull_request_labels pl ON pl.label_id=l.id WHERE pl.pull_request_id=? ORDER BY l.id`, id)
 	if e != nil {
 		return v, e
