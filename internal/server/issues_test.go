@@ -571,6 +571,27 @@ func TestPatchPullThroughIssues(t *testing.T) {
 	}
 	a.call("POST", base+"/labels", `{"name":"bug"}`, 201)
 	a.call("POST", "/repos/acme/other/labels", `{"name":"foreign"}`, 201)
+	checkPullAssignees := func(want ...string) {
+		t.Helper()
+		check := func(v map[string]any) {
+			assignees, ok := v["assignees"].([]any)
+			if !ok || len(assignees) != len(want) {
+				t.Fatalf("pull assignees = %v, want %v", v["assignees"], want)
+			}
+			for i, login := range want {
+				if obj(assignees[i])["login"] != login {
+					t.Fatalf("pull assignees = %v, want %v", assignees, want)
+				}
+			}
+		}
+		check(obj(a.call("GET", base+"/pulls/1", "", 200)))
+		pulls := a.call("GET", base+"/pulls?state=all", "", 200).([]any)
+		if len(pulls) != 1 {
+			t.Fatalf("pull list = %v", pulls)
+		}
+		check(obj(pulls[0]))
+	}
+	checkPullAssignees()
 	path := base + "/issues/1"
 	v := obj(a.call("PATCH", path, `{"title":"changed","body":"text","state":"closed","state_reason":"not_planned","labels":["BUG"],"assignees":["bob","alice","bob"]}`, 200))
 	if v["title"] != "changed" || v["body"] != "text" || v["state"] != "closed" || v["state_reason"] != "not_planned" || v["closed_at"] == nil || v["pull_request"] == nil || len(v["labels"].([]any)) != 1 || len(v["assignees"].([]any)) != 2 || obj(v["assignee"])["login"] != "alice" {
@@ -580,6 +601,7 @@ func TestPatchPullThroughIssues(t *testing.T) {
 	if v["title"] != "changed" || v["state_reason"] != "not_planned" || len(v["assignees"].([]any)) != 2 || len(v["labels"].([]any)) != 1 {
 		t.Fatal(v)
 	}
+	checkPullAssignees("alice", "bob")
 	a.call("PATCH", path, `{"title":"rollback","labels":["foreign"],"assignees":[]}`, 422)
 	a.call("PATCH", path, `{"title":" "}`, 422)
 	a.call("PATCH", path, `{"state":"invalid"}`, 422)
@@ -589,6 +611,11 @@ func TestPatchPullThroughIssues(t *testing.T) {
 	}
 	v = obj(a.call("PATCH", path, `{"state":"open","labels":[],"assignees":[]}`, 200))
 	if v["state_reason"] != "reopened" || v["closed_at"] != nil || v["assignee"] != nil || len(v["assignees"].([]any)) != 0 || len(v["labels"].([]any)) != 0 {
+		t.Fatal(v)
+	}
+	checkPullAssignees()
+	v = obj(a.call("GET", path, "", 200))
+	if v["assignee"] != nil || len(v["assignees"].([]any)) != 0 {
 		t.Fatal(v)
 	}
 	v = obj(a.call("PATCH", path, `{"state_reason":null}`, 200))
