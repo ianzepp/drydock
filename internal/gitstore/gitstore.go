@@ -51,7 +51,8 @@ func (s *Store) Init(ctx context.Context, owner, repo, branch string) error {
 }
 
 // ProvisionExisting initializes missing repositories retained in the metadata database.
-// Init publishes atomically without replacing an existing path.
+// Init publishes atomically without replacing an existing path, so an occupied path is
+// accepted only when git can use it as a bare repository.
 func (s *Store) ProvisionExisting(ctx context.Context, db *store.Store) error {
 	rows, err := db.DB.QueryContext(ctx, `SELECT owner, name, default_branch FROM repos`)
 	if err != nil {
@@ -66,12 +67,32 @@ func (s *Store) ProvisionExisting(ctx context.Context, db *store.Store) error {
 		if err := s.Init(ctx, owner, name, branch); err != nil {
 			var pathErr *os.PathError
 			if errors.As(err, &pathErr) && pathErr.Op == "publish" && pathErr.Path == s.Path(owner, name) && os.IsExist(err) {
+				if err := s.checkBare(ctx, owner, name); err != nil {
+					return fmt.Errorf("provision repository %s/%s: %s is not a usable bare repository: %w", owner, name, s.Path(owner, name), err)
+				}
 				continue
 			}
 			return fmt.Errorf("provision repository %s/%s: %w", owner, name, err)
 		}
 	}
 	return rows.Err()
+}
+
+// checkBare reports whether an existing path is a bare repository git can operate on.
+// It only inspects the path; an invalid repository is left untouched for an operator to fix.
+func (s *Store) checkBare(ctx context.Context, owner, repo string) error {
+	out, err := s.Run(ctx, owner, repo, "rev-parse", "--is-bare-repository")
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return fmt.Errorf("%s: %w", strings.TrimSpace(string(exitErr.Stderr)), err)
+		}
+		return err
+	}
+	if strings.TrimSpace(string(out)) != "true" {
+		return errors.New("git reports the path is not a bare repository")
+	}
+	return nil
 }
 
 // SetHEAD points the bare repository at its configured default branch.
