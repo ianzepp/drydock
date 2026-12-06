@@ -2,6 +2,7 @@ package gitstore
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -284,15 +285,15 @@ func TestRenameNoReplaceFallbackPublishesMissingDestination(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "marker"), []byte("source"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := renameNoReplaceFallback(src, dst); err != nil {
-		t.Fatal(err)
+	if err := renameNoReplaceFallback(src, dst); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("expected unsupported, got %v", err)
 	}
-	if _, err := os.Lstat(src); !os.IsNotExist(err) {
-		t.Fatalf("source remains after publication: %v", err)
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatalf("destination was created: %v", err)
 	}
-	marker, err := os.ReadFile(filepath.Join(dst, "marker"))
+	marker, err := os.ReadFile(filepath.Join(src, "marker"))
 	if err != nil || string(marker) != "source" {
-		t.Fatalf("destination marker: %q %v", marker, err)
+		t.Fatalf("source marker: %q %v", marker, err)
 	}
 }
 
@@ -313,35 +314,74 @@ func TestRenameNoReplaceFallbackDoesNotReplaceEmptyDestination(t *testing.T) {
 	}
 }
 
-func TestRenameNoReplaceFallbackReservesDestination(t *testing.T) {
+func TestRenameNoReplaceFallbackDoesNotExposePlaceholder(t *testing.T) {
 	dir := t.TempDir()
 	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "destination")
 	if err := os.Mkdir(src, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(src, "marker"), []byte("source"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	raced := false
+	called := false
 	err := publishFallback(src, dst, func() {
-		raced = true
-		if err := os.Mkdir(dst, 0700); !os.IsExist(err) {
-			t.Fatalf("concurrent creator acquired the reserved destination: %v", err)
+		called = true
+		if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+			t.Fatalf("destination visible before publication: %v", err)
 		}
 	})
-	if err != nil {
-		t.Fatal(err)
+	if !called || !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("called=%v, expected unsupported, got %v", called, err)
 	}
-	if !raced {
-		t.Fatal("publication window was not exercised")
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatalf("destination left behind: %v", err)
 	}
-	marker, err := os.ReadFile(filepath.Join(dst, "marker"))
-	if err != nil || string(marker) != "source" {
-		t.Fatalf("destination marker: %q %v", marker, err)
+	if _, err := os.Lstat(src); err != nil {
+		t.Fatalf("source changed: %v", err)
 	}
 }
 
-func TestRenameNoReplaceFallbackFailsWhenReservationFilled(t *testing.T) {
+func TestRenameNoReplaceFallbackConcurrentRecreation(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "destination")
+	if err := os.Mkdir(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "marker"), []byte("source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var replacement os.FileInfo
+	err := publishFallback(src, dst, func() {
+		if err := os.Mkdir(dst, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(dst); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(dst, 0700); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		replacement, err = os.Stat(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("expected unsupported, got %v", err)
+	}
+	info, err := os.Stat(dst)
+	if err != nil || replacement == nil || !os.SameFile(replacement, info) {
+		t.Fatalf("replacement directory changed: %v", err)
+	}
+	entries, err := os.ReadDir(dst)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("destination not empty: %v %v", entries, err)
+	}
+	marker, err := os.ReadFile(filepath.Join(src, "marker"))
+	if err != nil || string(marker) != "source" {
+		t.Fatalf("source marker: %q %v", marker, err)
+	}
+}
+
+func TestRenameNoReplaceFallbackConcurrentNonemptyDestination(t *testing.T) {
 	dir := t.TempDir()
 	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "destination")
 	if err := os.Mkdir(src, 0700); err != nil {
@@ -351,20 +391,21 @@ func TestRenameNoReplaceFallbackFailsWhenReservationFilled(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := publishFallback(src, dst, func() {
+		if err := os.Mkdir(dst, 0700); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(dst, "marker"), []byte("racing"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	})
-	if err == nil {
-		t.Fatal("expected publication to fail over a filled reservation")
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("expected unsupported, got %v", err)
 	}
-	marker, err := os.ReadFile(filepath.Join(dst, "marker"))
-	if err != nil || string(marker) != "racing" {
-		t.Fatalf("racing marker: %q %v", marker, err)
-	}
-	marker, err = os.ReadFile(filepath.Join(src, "marker"))
-	if err != nil || string(marker) != "source" {
-		t.Fatalf("source marker: %q %v", marker, err)
+	for path, want := range map[string]string{src: "source", dst: "racing"} {
+		marker, err := os.ReadFile(filepath.Join(path, "marker"))
+		if err != nil || string(marker) != want {
+			t.Fatalf("%s marker: %q %v", path, marker, err)
+		}
 	}
 }
 
