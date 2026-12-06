@@ -273,15 +273,14 @@ func (d *Dispatcher) reconcileRepo(ctx context.Context, repoID int64, owner, nam
 		if h.sha == "" {
 			continue
 		}
-		res, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO observed_pull_heads(pull_id,sha) VALUES(?,?)`, h.id, h.sha)
+		// The details row tracks the last reconciled head. Update it and enqueue
+		// the event in the same transaction so retries cannot duplicate a transition.
+		res, e := tx.ExecContext(ctx, `UPDATE pull_request_details SET head_sha=? WHERE pull_request_id=? AND head_sha<>?`, h.sha, h.id, h.sha)
 		if e != nil {
 			return
 		}
 		n, e := res.RowsAffected()
 		if e != nil {
-			return
-		}
-		if _, e = tx.ExecContext(ctx, `UPDATE pull_request_details SET head_sha=? WHERE pull_request_id=?`, h.sha, h.id); e != nil {
 			return
 		}
 		if n > 0 {
@@ -299,15 +298,18 @@ func (d *Dispatcher) reconcileRepo(ctx context.Context, repoID int64, owner, nam
 }
 
 func (d *Dispatcher) branchHeads(ctx context.Context, owner, name string) (map[string]string, error) {
-	out, err := d.cfg.Git.Run(ctx, owner, name, "for-each-ref", "--format=%(refname:short)%00%(objectname)", "--", "refs/heads/")
+	out, err := d.cfg.Git.Run(ctx, owner, name, "for-each-ref", "--format=%(refname)%00%(objectname)", "--", "refs/heads/")
 	if err != nil {
 		return nil, err
 	}
 	heads := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
 		parts := strings.SplitN(line, "\x00", 2)
-		if len(parts) == 2 && gitstore.ValidRef(parts[0]) && validSHA(parts[1]) {
-			heads[parts[0]] = parts[1]
+		if len(parts) == 2 && strings.HasPrefix(parts[0], "refs/heads/") && validSHA(parts[1]) {
+			branch := strings.TrimPrefix(parts[0], "refs/heads/")
+			if gitstore.ValidRef(branch) {
+				heads[branch] = parts[1]
+			}
 		}
 	}
 	return heads, nil

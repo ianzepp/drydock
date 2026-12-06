@@ -281,6 +281,21 @@ func TestPullRequestLifecycle(t *testing.T) {
 		t.Fatalf("issue not closed: %+v", closed)
 	}
 	f.request("GET", "/repos/acme/demo/branches/feature", "", 404)
+	// The reviewed commit must survive maintenance even without its branch.
+	beforePrune := f.request("GET", "/repos/acme/demo/pulls/2/files", "", 200)
+	testGit(t, f.bare, "reflog", "expire", "--expire=now", "--all")
+	testGit(t, f.bare, "gc", "--prune=now")
+	afterPrune := f.request("GET", "/repos/acme/demo/pulls/2/files", "", 200)
+	if string(afterPrune) != string(beforePrune) {
+		t.Fatalf("files changed after pruning: before %s, after %s", beforePrune, afterPrune)
+	}
+	var prunedFiles []pullFile
+	if err := json.Unmarshal(afterPrune, &prunedFiles); err != nil {
+		t.Fatal(err)
+	}
+	if len(prunedFiles) != 1 || prunedFiles[0].Filename != "other.txt" || !strings.Contains(prunedFiles[0].Patch, "+two") {
+		t.Fatalf("files after pruning: %+v", prunedFiles)
+	}
 	// Recreating the deleted branch must not change the merged review snapshot.
 	testGit(t, f.bare, "update-ref", "refs/heads/feature", f.conf)
 	if err := json.Unmarshal(f.request("GET", "/repos/acme/demo/pulls/2", "", 200), &got); err != nil {
@@ -295,6 +310,53 @@ func TestPullRequestLifecycle(t *testing.T) {
 	}
 	if len(mergedFiles) != 1 || mergedFiles[0].Filename != "other.txt" || !strings.Contains(mergedFiles[0].Patch, "+two") {
 		t.Fatalf("merged files: %+v", mergedFiles)
+	}
+}
+
+func TestPullFilesRenameAndQuotedPaths(t *testing.T) {
+	f := newPullFixture(t)
+	tabName := "tab\tname.txt"
+	// The tab-named file has to exist on the base branch so the feature can
+	// modify it rather than add it.
+	testGit(t, f.work, "checkout", "main")
+	if err := os.WriteFile(filepath.Join(f.work, tabName), []byte("one\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, f.work, "add", "--", tabName)
+	testGit(t, f.work, "commit", "-m", "add tab file")
+	testGit(t, f.work, "push", "origin", "main")
+
+	testGit(t, f.work, "checkout", "-b", "paths")
+	testGit(t, f.work, "mv", "file.txt", "renamed.txt")
+	if err := os.WriteFile(filepath.Join(f.work, tabName), []byte("one\ntwo\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, f.work, "add", "--", tabName)
+	testGit(t, f.work, "commit", "-m", "rename and edit quoted path")
+	testGit(t, f.work, "push", "origin", "paths")
+
+	var pr pullRequest
+	if err := json.Unmarshal(f.request("POST", "/repos/acme/demo/pulls", `{"title":"paths","head":"acme:paths","base":"main"}`, 201), &pr); err != nil {
+		t.Fatal(err)
+	}
+	var files []pullFile
+	if err := json.Unmarshal(f.request("GET", "/repos/acme/demo/pulls/"+strconv.FormatInt(pr.Number, 10)+"/files", "", 200), &files); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]pullFile{}
+	for _, file := range files {
+		byName[file.Filename] = file
+	}
+	if len(files) != 2 {
+		t.Fatalf("files: %+v", files)
+	}
+	renamed, ok := byName["renamed.txt"]
+	if !ok || renamed.Status != "renamed" || renamed.PreviousFilename != "file.txt" || !strings.Contains(renamed.Patch, "rename to renamed.txt") {
+		t.Fatalf("rename: %+v", files)
+	}
+	tabbed, ok := byName[tabName]
+	if !ok || tabbed.Status != "modified" || tabbed.Additions != 1 || !strings.Contains(tabbed.Patch, "+two") {
+		t.Fatalf("tab file: %+v", files)
 	}
 }
 
@@ -313,6 +375,9 @@ func TestMergeRefsPinnedHead(t *testing.T) {
 	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got != baseSHA {
 		t.Fatalf("base advanced on head mismatch: %s", got)
 	}
+	if out := testGit(t, f.bare, "for-each-ref", "--format=%(refname)", "refs/drydock/merged-heads"); out != "" {
+		t.Fatalf("retention ref created on failed transaction: %s", out)
+	}
 
 	// A concurrent base push aborts too, and the head stays put.
 	if err := s.updateMergeRefs(ctx, "acme", "demo", "main", f.conf, newSHA, "feature", headSHA); !errors.Is(err, errBaseModified) {
@@ -321,6 +386,17 @@ func TestMergeRefsPinnedHead(t *testing.T) {
 	if got := testGit(t, f.bare, "rev-parse", "refs/heads/feature"); got != headSHA {
 		t.Fatalf("head moved on base mismatch: %s", got)
 	}
+
+	// A conflicting internal ref must not allow the base to advance.
+	blocker := "refs/drydock/merged-heads/" + headSHA + "/blocker"
+	testGit(t, f.bare, "update-ref", blocker, headSHA)
+	if err := s.updateMergeRefs(ctx, "acme", "demo", "main", baseSHA, newSHA, "feature", headSHA); err == nil || errors.Is(err, errBaseModified) || errors.Is(err, errHeadModified) {
+		t.Fatalf("retention failure: %v", err)
+	}
+	if got := testGit(t, f.bare, "rev-parse", "refs/heads/main"); got != baseSHA {
+		t.Fatalf("base advanced on retention failure: %s", got)
+	}
+	testGit(t, f.bare, "update-ref", "-d", blocker)
 
 	// Matching values advance the base and pin the head without moving it.
 	if err := s.updateMergeRefs(ctx, "acme", "demo", "main", baseSHA, newSHA, "feature", headSHA); err != nil {
@@ -331,6 +407,9 @@ func TestMergeRefsPinnedHead(t *testing.T) {
 	}
 	if got := testGit(t, f.bare, "rev-parse", "refs/heads/feature"); got != headSHA {
 		t.Fatalf("head moved: %s", got)
+	}
+	if got := testGit(t, f.bare, "rev-parse", "refs/drydock/merged-heads/"+headSHA); got != headSHA {
+		t.Fatalf("retained head: %s", got)
 	}
 
 	// Rewind only fires while the base still sits at the squash commit.
@@ -454,5 +533,69 @@ func TestMergeCanceledAfterRefTransaction(t *testing.T) {
 	}
 	if pr.Merged || pr.State != "open" {
 		t.Fatalf("pull mutated: %+v", pr)
+	}
+}
+
+func TestMergeRejectsConcurrentPullChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name, patch string
+	}{
+		{"close", `{"state":"closed"}`},
+		{"retarget", `{"base":"conflict"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPullFixture(t)
+			f.request("POST", "/repos/acme/demo/pulls", `{"title":"Feature","head":"feature","base":"main"}`, 201)
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			marker, release := filepath.Join(dir, "paused"), filepath.Join(dir, "release")
+			script := "#!/bin/sh\ncase \" $* \" in\n *' commit-tree '*)\n  : > " + strconv.Quote(marker) + "\n  while [ ! -f " + strconv.Quote(release) + " ]; do sleep 0.01; done;;\nesac\nexec " + strconv.Quote(realGit) + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			defer os.WriteFile(release, nil, 0600)
+			req := httptest.NewRequest(http.MethodPut, "/repos/acme/demo/pulls/1/merge", strings.NewReader(`{"merge_method":"squash"}`))
+			req.Header.Set("Authorization", "Bearer secret")
+			recorder := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() { New(f.db, "secret", "alice").ServeHTTP(recorder, req); close(done) }()
+			deadline := time.After(10 * time.Second)
+			for {
+				if _, err := os.Stat(marker); err == nil {
+					break
+				}
+				select {
+				case <-done:
+					t.Fatal("merge exited before squash preparation")
+				case <-deadline:
+					t.Fatal("timed out waiting for merge")
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			f.request("PATCH", "/repos/acme/demo/pulls/1", tc.patch, 200)
+			before := f.request("GET", "/repos/acme/demo/pulls/1", "", 200)
+			refs := testGit(t, f.bare, "show-ref")
+			if err := os.WriteFile(release, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("merge did not finish")
+			}
+			if recorder.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("merge status %d: %s", recorder.Code, recorder.Body.String())
+			}
+			if after := f.request("GET", "/repos/acme/demo/pulls/1", "", 200); string(after) != string(before) {
+				t.Fatalf("pull changed: before %s after %s", before, after)
+			}
+			if after := testGit(t, f.bare, "show-ref"); after != refs {
+				t.Fatalf("refs changed: before %s after %s", refs, after)
+			}
+		})
 	}
 }
