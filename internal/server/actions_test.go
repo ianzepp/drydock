@@ -616,6 +616,51 @@ func TestPushDispatchPullHeads(t *testing.T) {
 	}
 }
 
+func TestPushPullHeadWithSameNamedTagThroughGitHTTP(t *testing.T) {
+	f := newPullFixture(t)
+	shipyard := t.TempDir()
+	stubShipyard(t, shipyard, "review/run-review", "review")
+	d := newActionDispatcher(t, f.db, shipyard)
+	ts := httptest.NewServer(NewWithDispatcher(f.db, "secret", d))
+	defer ts.Close()
+	actionRequest(t, ts.Client(), ts.URL, "POST", "/repos/acme/demo/pulls", `{"title":"feature","head":"feature","base":"main"}`, 201)
+
+	testGit(t, f.work, "checkout", "feature")
+	testGit(t, f.work, "tag", "feature")
+	testGit(t, f.work, "push", "origin", "refs/tags/feature:refs/tags/feature")
+	if err := os.WriteFile(filepath.Join(f.work, "push-file"), []byte("push"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, f.work, "add", "push-file")
+	testGit(t, f.work, "commit", "-m", "advance feature")
+	sha := testGit(t, f.work, "rev-parse", "HEAD")
+	remote := strings.Replace(ts.URL, "http://", "http://user:secret@", 1) + "/acme/demo.git"
+	testGit(t, f.work, "push", remote, "refs/heads/feature:refs/heads/feature")
+
+	deadline := time.Now().Add(10 * time.Second)
+	var count int
+	for time.Now().Before(deadline) {
+		if err := f.db.DB.QueryRow(`SELECT count(*) FROM workflow_runs WHERE head_sha=? AND event='pull_request' AND branch='feature' AND name IN ('CI','PR review')`, sha).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count == 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if count != 2 {
+		t.Fatalf("PR CI and review runs for feature: %d", count)
+	}
+	var head string
+	var branchEvents int
+	if err := f.db.DB.QueryRow(`SELECT head_sha FROM pull_request_details`).Scan(&head); err != nil || head != sha {
+		t.Fatalf("PR head %s, want %s: %v", head, sha, err)
+	}
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM event_outbox WHERE kind='branch_push' AND head_sha=?`, sha).Scan(&branchEvents); err != nil || branchEvents != 0 {
+		t.Fatalf("unexpected branch events %d: %v", branchEvents, err)
+	}
+}
+
 func TestEventOutboxExpansionRollsBackAndRetries(t *testing.T) {
 	f := newPullFixture(t)
 	shipyard := t.TempDir()
