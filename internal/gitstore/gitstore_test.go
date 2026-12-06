@@ -2,6 +2,7 @@ package gitstore
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -312,8 +313,13 @@ func TestInitDoesNotOverwriteConcurrentPath(t *testing.T) {
 	t.Setenv("PATH", bin)
 	t.Setenv("REAL_GIT", realGit)
 	t.Setenv("DEST", g.Path("owner", "repo"))
-	if err := g.Init(context.Background(), "owner", "repo", "main"); !os.IsExist(err) {
+	err = g.Init(context.Background(), "owner", "repo", "main")
+	if !os.IsExist(err) {
 		t.Fatalf("expected existing path error, got %v", err)
+	}
+	pathErr, ok := err.(*os.PathError)
+	if !ok || pathErr.Op != "publish" || pathErr.Path != g.Path("owner", "repo") || pathErr.Err != os.ErrExist {
+		t.Fatalf("expected single publish PathError wrapping os.ErrExist, got %#v", err)
 	}
 	marker, err := os.ReadFile(filepath.Join(g.Path("owner", "repo"), "marker"))
 	if err != nil || string(marker) != "preserved" {
@@ -446,5 +452,62 @@ func TestProvisionExistingRejectsBadNonDefaultBranch(t *testing.T) {
 				t.Fatalf("expected bad other branch error, got %v", err)
 			}
 		})
+	}
+}
+
+func TestProvisionExistingConcurrentPath(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "drydock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.CreateRepo(ctx, "owner", "repo", false, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New(dir)
+	bin := t.TempDir()
+	script := "#!/bin/sh\n\"$REAL_GIT\" \"$@\" || exit $?\nif [ \"$1\" = init ]; then\n  \"$REAL_GIT\" init --bare \"$DEST\" || exit $?\n  printf preserved > \"$DEST/marker\"\nfi\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("REAL_GIT", realGit)
+	t.Setenv("DEST", g.Path("owner", "repo"))
+	if err := g.ProvisionExisting(ctx, db); err != nil {
+		t.Fatalf("provision concurrent destination: %v", err)
+	}
+	out, err := exec.Command(realGit, "--git-dir="+g.Path("owner", "repo"), "rev-parse", "--is-bare-repository").Output()
+	if err != nil || strings.TrimSpace(string(out)) != "true" {
+		t.Fatalf("destination is not a bare repository: %q %v", out, err)
+	}
+	marker, err := os.ReadFile(filepath.Join(g.Path("owner", "repo"), "marker"))
+	if err != nil || string(marker) != "preserved" {
+		t.Fatalf("marker: %q %v", marker, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(g.Path("owner", "repo")))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("temporary initialization not cleaned up: %v %v", entries, err)
+	}
+}
+
+func TestInitPreservesPublishFailure(t *testing.T) {
+	dir := t.TempDir()
+	bin := t.TempDir()
+	script := "#!/bin/sh\nfor arg do :; done\n/bin/rm -rf \"$arg\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	g := New(dir)
+	err := g.Init(context.Background(), "owner", "repo", "main")
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Op != "publish" || pathErr.Path != g.Path("owner", "repo") || !errors.Is(err, os.ErrNotExist) || os.IsExist(err) {
+		t.Fatalf("expected preserved missing-source publish error, got %v", err)
 	}
 }

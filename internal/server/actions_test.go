@@ -585,6 +585,7 @@ func TestPushDispatchPullHeads(t *testing.T) {
 	c := ts.Client()
 	actionRequest(t, c, ts.URL, "POST", "/repos/acme/demo/pulls", `{"title":"feature","head":"feature","base":"main"}`, 201)
 	testGit(t, f.work, "checkout", "feature")
+	original := testGit(t, f.work, "rev-parse", "HEAD")
 	if err := os.WriteFile(filepath.Join(f.work, "push-file"), []byte("push"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -613,6 +614,106 @@ func TestPushDispatchPullHeads(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	if err := f.db.DB.QueryRow(`SELECT count(*) FROM workflow_runs WHERE head_sha=? AND event='pull_request'`, sha).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("duplicate runs %d %v", count, err)
+	}
+	// Wait for the opening workflows too, then return to their previously seen head.
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := f.db.DB.QueryRow(`SELECT count(*) FROM workflow_runs WHERE head_sha=? AND event='pull_request'`, original).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count == 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if count != 2 {
+		t.Fatalf("opening runs: %d", count)
+	}
+	testGit(t, f.work, "push", "--force", remote, original+":refs/heads/feature")
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := f.db.DB.QueryRow(`SELECT count(*) FROM workflow_runs WHERE head_sha=? AND event='pull_request'`, original).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count == 4 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if count != 4 {
+		t.Fatalf("restored head runs: %d", count)
+	}
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM check_runs WHERE head_sha=?`, original).Scan(&checks); err != nil || checks != 4 {
+		t.Fatalf("restored head checks %d: %v", checks, err)
+	}
+	for _, workflow := range []string{"ci.yml", "pr-review.yml"} {
+		if err := f.db.DB.QueryRow(`SELECT count(*) FROM workflow_runs WHERE head_sha=? AND event='pull_request' AND workflow_path=?`, original, workflow).Scan(&count); err != nil || count != 2 {
+			t.Fatalf("restored %s runs %d: %v", workflow, count, err)
+		}
+	}
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM workflow_runs WHERE head_sha=? AND event='push'`, original).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("restored branch runs %d: %v", count, err)
+	}
+	testGit(t, f.work, "push", remote, original+":refs/heads/feature")
+	// A replayed receive intent with the same final ref must not dispatch again.
+	var repoID int64
+	if err := f.db.DB.QueryRow(`SELECT id FROM repos WHERE owner='acme' AND name='demo'`).Scan(&repoID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.BeginReceive(t.Context(), repoID, "acme", "demo"); err != nil {
+		t.Fatal(err)
+	}
+	d.EndReceive(repoID)
+	time.Sleep(500 * time.Millisecond)
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM workflow_runs WHERE head_sha=? AND event='pull_request'`, original).Scan(&count); err != nil || count != 4 {
+		t.Fatalf("duplicate restored head runs %d: %v", count, err)
+	}
+}
+
+func TestPushDispatchReconciliationRollsBackAndRetries(t *testing.T) {
+	f := newPullFixture(t)
+	shipyard := t.TempDir()
+	stubShipyard(t, shipyard, "review/run-review", "review")
+	d := newActionDispatcher(t, f.db, shipyard)
+	ts := httptest.NewServer(NewWithDispatcher(f.db, "secret", d))
+	defer ts.Close()
+	actionRequest(t, ts.Client(), ts.URL, "POST", "/repos/acme/demo/pulls", `{"title":"feature","head":"feature","base":"main"}`, 201)
+	testGit(t, f.work, "checkout", "feature")
+	original := testGit(t, f.work, "rev-parse", "HEAD")
+	if _, err := f.db.DB.Exec(`CREATE TRIGGER fail_pull_push BEFORE INSERT ON event_outbox WHEN NEW.kind='pull_push' BEGIN SELECT RAISE(ABORT,'push failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.work, "retry"), []byte("push"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, f.work, "add", "retry")
+	testGit(t, f.work, "commit", "-m", "retry push")
+	sha := testGit(t, f.work, "rev-parse", "HEAD")
+	remote := strings.Replace(ts.URL, "http://", "http://user:secret@", 1) + "/acme/demo.git"
+	testGit(t, f.work, "push", remote, "feature")
+	// The failed enqueue must leave both the old head and the intent intact.
+	time.Sleep(500 * time.Millisecond)
+	var head string
+	var intents int
+	if err := f.db.DB.QueryRow(`SELECT head_sha, (SELECT count(*) FROM receive_intents) FROM pull_request_details`).Scan(&head, &intents); err != nil || head != original || intents != 1 {
+		t.Fatalf("rollback head=%s intents=%d: %v", head, intents, err)
+	}
+	if _, err := f.db.DB.Exec(`DROP TRIGGER fail_pull_push`); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	var runs int
+	for time.Now().Before(deadline) {
+		if err := f.db.DB.QueryRow(`SELECT (SELECT count(*) FROM workflow_runs WHERE head_sha=? AND event='pull_request'), (SELECT count(*) FROM receive_intents)`, sha).Scan(&runs, &intents); err != nil {
+			t.Fatal(err)
+		}
+		if runs == 2 && intents == 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if runs != 2 || intents != 0 {
+		t.Fatalf("retry runs=%d intents=%d", runs, intents)
 	}
 }
 

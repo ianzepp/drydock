@@ -18,6 +18,11 @@ import (
 // File is a changed file and its textual patch.
 type File struct{ Filename, Status, Patch string }
 
+// ErrDiffUnavailable reports that a pull request's diff cannot be produced,
+// for example after its base branch is deleted, while the rest of the pull
+// request record stays readable.
+var ErrDiffUnavailable = errors.New("diff unavailable")
+
 // Backend supplies data already subject to the API's git and log safety checks.
 type Backend interface {
 	Files(*http.Request, store.Repo, int64) ([]File, error)
@@ -192,7 +197,7 @@ func (h Handler) issues(r *http.Request, repo store.Repo, p *page) error {
 		return errInvalidState
 	}
 	p.Label = r.URL.Query().Get("label")
-	rows, err := h.Store.DB.QueryContext(r.Context(), `SELECT i.id,i.number,i.title,i.state,(SELECT count(*) FROM issue_dependencies WHERE issue_id=i.id) FROM issues i WHERE i.repo_id=? AND (?='all' OR i.state=?) AND (?='' OR EXISTS(SELECT 1 FROM issue_labels x JOIN labels l ON l.id=x.label_id WHERE x.issue_id=i.id AND l.name=?)) ORDER BY i.number DESC`, repo.ID, p.State, p.State, p.Label, p.Label)
+	rows, err := h.Store.DB.QueryContext(r.Context(), `SELECT i.id,i.number,i.title,i.state,(SELECT count(*) FROM issue_dependencies WHERE issue_id=i.id) FROM issues i WHERE i.repo_id=? AND (?='all' OR i.state=?) AND (?='' OR EXISTS(SELECT 1 FROM issue_labels x JOIN labels l ON l.id=x.label_id WHERE x.issue_id=i.id AND l.name=? COLLATE NOCASE)) ORDER BY i.number DESC`, repo.ID, p.State, p.State, p.Label, p.Label)
 	if err != nil {
 		return err
 	}
@@ -358,10 +363,13 @@ func (h Handler) pull(r *http.Request, repo store.Repo, n int64, p *page) error 
 		return err
 	}
 	files, err := h.Backend.Files(r, repo, n)
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrDiffUnavailable) {
 		return err
 	}
 	s := section{Title: "Changed files"}
+	if err != nil {
+		s.Items = append(s.Items, item{Title: "Diff unavailable", Body: "The diff for this pull request cannot be produced, usually because its base branch was deleted. The pull request metadata, checks and discussion remain available."})
+	}
 	for _, f := range files {
 		s.Items = append(s.Items, item{Title: f.Filename, State: f.Status, Body: f.Patch})
 	}

@@ -34,7 +34,7 @@ func (b uiBackend) Files(r *http.Request, repo store.Repo, n int64) ([]webui.Fil
 	w := &uiResponse{header: make(http.Header)}
 	b.s.pullFiles(w, r, repo.Owner.Login, repo.Name, repo, n)
 	if w.status != http.StatusOK {
-		return nil, fmt.Errorf("pull files: status %d", w.status)
+		return nil, fmt.Errorf("%w: pull files: status %d", webui.ErrDiffUnavailable, w.status)
 	}
 	var files []webui.File
 	err := json.Unmarshal(w.body.Bytes(), &files)

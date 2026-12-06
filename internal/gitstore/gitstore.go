@@ -45,6 +45,9 @@ func (s *Store) Init(ctx context.Context, owner, repo, branch string) error {
 		return err
 	}
 	if err := renameNoReplace(tmp, p); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			err = os.ErrExist
+		}
 		return &os.PathError{Op: "publish", Path: p, Err: err}
 	}
 	return nil
