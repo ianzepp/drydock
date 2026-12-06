@@ -455,6 +455,61 @@ func TestCompletionRetryStopsOnClose(t *testing.T) {
 	}
 }
 
+func TestCompletionConnectionWaitStopsOnClose(t *testing.T) {
+	db, g, repo, sha := seedRepo(t)
+	shipyard := t.TempDir()
+	dir := t.TempDir()
+	started, gate := filepath.Join(dir, "started"), filepath.Join(dir, "gate")
+	script := filepath.Join(shipyard, "triage", "run-status-triage")
+	if err := os.MkdirAll(filepath.Dir(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ntouch '"+started+"'\nwhile [ ! -f '"+gate+"' ]; do sleep 0.01; done\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	id := insertRun(t, db, repo, sha, "queued")
+	if _, err := db.DB.Exec(`UPDATE workflow_runs SET workflow_path='status-triage.yml' WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	d := New(testConfig(db, g, shipyard))
+	defer d.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("script did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	conn, err := db.DB.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	waits := db.DB.Stats().WaitCount
+	if err := os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for db.DB.Stats().WaitCount == waits {
+		if time.Now().After(deadline) {
+			t.Fatal("completion did not wait for connection")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	done := make(chan struct{})
+	go func() { d.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		conn.Close()
+		<-done
+		t.Fatal("close blocked on completion connection acquisition")
+	}
+}
+
 func TestRecoveryBacklogDoesNotBlockNew(t *testing.T) {
 	db, g, repo, sha := seedRepo(t)
 	// A full recovery queue must not prevent New from returning.

@@ -806,6 +806,17 @@ func (d *Dispatcher) environment(run runRow, workdir string) []string {
 }
 
 func (d *Dispatcher) complete(ctx context.Context, runID, jobID, checkRunID int64, conclusion, logPath, failure string, overrides ...string) {
+	// Give a process interrupted by shutdown a bounded chance to record its
+	// result. Attempts already in flight are canceled immediately by Close.
+	var cancel context.CancelFunc
+	if d.ctx.Err() != nil {
+		ctx, cancel = context.WithTimeout(ctx, time.Second)
+		defer cancel()
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(d.ctx, cancel)
+		defer func() { stop(); cancel() }()
+	}
 	t := now()
 	started, completed := "", t
 	if len(overrides) > 0 {
@@ -823,7 +834,7 @@ func (d *Dispatcher) complete(ctx context.Context, runID, jobID, checkRunID int6
 		timer := time.NewTimer(time.Second)
 		select {
 		case <-timer.C:
-		case <-d.ctx.Done():
+		case <-ctx.Done():
 			timer.Stop()
 			return
 		}
@@ -865,7 +876,10 @@ func (d *Dispatcher) completeOnce(ctx context.Context, runID, jobID, checkRunID 
 	if err = tx.Commit(); err != nil {
 		// A failed SQLite COMMIT can leave the transaction open. database/sql
 		// considers the Tx finished, so roll back on its pinned connection.
-		if _, rollbackErr := conn.ExecContext(context.Background(), `ROLLBACK`); rollbackErr != nil {
+		// Allow cleanup after cancellation, but do not hold shutdown indefinitely.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if _, rollbackErr := conn.ExecContext(cleanupCtx, `ROLLBACK`); rollbackErr != nil {
 			return fmt.Errorf("commit: %w (rollback: %v)", err, rollbackErr)
 		}
 		return err
