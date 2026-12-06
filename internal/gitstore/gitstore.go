@@ -2,6 +2,7 @@
 package gitstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -94,6 +95,22 @@ func (s *Store) checkBare(ctx context.Context, owner, repo string) error {
 	}
 	if strings.TrimSpace(string(out)) != "true" {
 		return errors.New("git reports the path is not a bare repository")
+	}
+	cmd := exec.CommandContext(ctx, "git", "--git-dir="+s.Path(owner, repo), "for-each-ref", "--format=%(refname)", "refs/heads/")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err = cmd.Output()
+	if err != nil {
+		return fmt.Errorf("list branch tips: %s: %w", strings.TrimSpace(stderr.String()), err)
+	}
+	// Git can skip broken refs with only a warning and a successful exit status.
+	if stderr.Len() != 0 {
+		return fmt.Errorf("list branch tips: %s", strings.TrimSpace(stderr.String()))
+	}
+	for _, ref := range strings.Fields(string(out)) {
+		if _, err := s.Run(ctx, owner, repo, "cat-file", "commit", ref+"^{commit}"); err != nil {
+			return fmt.Errorf("branch %s does not resolve to a readable commit: %w", ref, err)
+		}
 	}
 	return nil
 }

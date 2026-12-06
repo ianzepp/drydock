@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -327,6 +328,161 @@ func TestInitDoesNotOverwriteConcurrentPath(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Dir(g.Path("owner", "repo")))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("temporary initialization not cleaned up: %v %v", entries, err)
+	}
+}
+
+func TestProvisionExistingChecksBranchTips(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "drydock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.CreateRepo(ctx, "owner", "repo", false, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	g := New(dir)
+	if err := g.Init(ctx, "owner", "repo", "main"); err != nil {
+		t.Fatal(err)
+	}
+	path := g.Path("owner", "repo")
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := g.RunInput(ctx, "owner", "repo", "", []string{"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com"}, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	tree := run("mktree")
+	commit := run("commit-tree", tree, "-m", "test")
+	run("update-ref", "refs/heads/main", commit)
+	run("update-ref", "refs/heads/other", commit)
+	if err := g.ProvisionExisting(ctx, db); err != nil {
+		t.Fatalf("valid commits rejected: %v", err)
+	}
+	object := filepath.Join(path, "objects", commit[:2], commit[2:])
+	if err := os.Remove(object); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() map[string]string {
+		t.Helper()
+		files := make(map[string]string)
+		err := filepath.Walk(path, func(name string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(path, name)
+			if err != nil {
+				return err
+			}
+			value := info.Mode().String()
+			if info.Mode().IsRegular() {
+				data, err := os.ReadFile(name)
+				if err != nil {
+					return err
+				}
+				value += string(data)
+			}
+			files[rel] = value
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	before := snapshot()
+	err = g.ProvisionExisting(ctx, db)
+	if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "refs/heads/") {
+		t.Fatalf("expected path and branch error, got %v", err)
+	}
+	if after := snapshot(); !reflect.DeepEqual(before, after) {
+		t.Fatal("repository changed during validation")
+	}
+
+}
+
+func TestProvisionExistingRejectsBadNonDefaultBranch(t *testing.T) {
+	for _, kind := range []string{"missing-loose", "missing-packed", "non-commit"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			db, err := store.Open(filepath.Join(dir, "drydock.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.CreateRepo(ctx, "owner", "repo", false, "main", false); err != nil {
+				t.Fatal(err)
+			}
+			g := New(dir)
+			if err := g.Init(ctx, "owner", "repo", "main"); err != nil {
+				t.Fatal(err)
+			}
+			run := func(args ...string) string {
+				t.Helper()
+				out, err := g.RunInput(ctx, "owner", "repo", "", []string{"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com"}, args...)
+				if err != nil {
+					t.Fatalf("git %v: %v", args, err)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			tree := run("mktree")
+			main := run("commit-tree", tree, "-m", "main")
+			other := run("commit-tree", tree, "-m", "other")
+			run("update-ref", "refs/heads/main", main)
+			if kind == "non-commit" {
+				// Write directly: update-ref refuses a non-commit branch tip.
+				if err := os.WriteFile(filepath.Join(g.Path("owner", "repo"), "refs/heads/other"), []byte(tree+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				run("update-ref", "refs/heads/other", other)
+				if kind == "missing-packed" {
+					run("pack-refs", "--all")
+				}
+				if err := os.Remove(filepath.Join(g.Path("owner", "repo"), "objects", other[:2], other[2:])); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = g.ProvisionExisting(ctx, db)
+			if err == nil || !strings.Contains(err.Error(), "refs/heads/other") || !strings.Contains(err.Error(), g.Path("owner", "repo")) {
+				t.Fatalf("expected bad other branch error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestProvisionExistingRejectsBrokenRef(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "drydock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.CreateRepo(ctx, "owner", "repo", false, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	g := New(dir)
+	if err := g.Init(ctx, "owner", "repo", "main"); err != nil {
+		t.Fatal(err)
+	}
+	path := g.Path("owner", "repo")
+	ref := filepath.Join(path, "refs", "heads", "broken")
+	contents := []byte("not-an-object-id\n")
+	if err := os.WriteFile(ref, contents, 0600); err != nil {
+		t.Fatal(err)
+	}
+	err = g.ProvisionExisting(ctx, db)
+	if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "refs/heads/broken") {
+		t.Fatalf("expected path and broken ref error, got %v", err)
+	}
+	got, err := os.ReadFile(ref)
+	if err != nil || string(got) != string(contents) {
+		t.Fatalf("broken ref changed: %q, %v", got, err)
 	}
 }
 
