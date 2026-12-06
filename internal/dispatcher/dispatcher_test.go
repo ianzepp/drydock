@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -282,10 +283,175 @@ func TestCompletionRollsBackOnJobFailure(t *testing.T) {
 	if _, err := db.DB.Exec(`CREATE TRIGGER fail_job BEFORE UPDATE ON workflow_jobs BEGIN SELECT RAISE(ABORT,'test failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	d.complete(context.Background(), id, job, check, "success", "log", "")
+	if err := d.completeOnce(context.Background(), id, job, check, "success", "log", "", "", now(), now()); err == nil {
+		t.Fatal("expected completion failure")
+	}
 	status, _, _ := runState(t, db, id)
 	if status != "in_progress" {
 		t.Fatalf("partial completion persisted: %s", status)
+	}
+}
+
+func TestCompletionCommitFailureRollsBack(t *testing.T) {
+	db, g, repo, sha := seedRepo(t)
+	d := NewPaused(testConfig(db, g, t.TempDir()))
+	defer d.Close()
+	id := insertRun(t, db, repo, sha, "in_progress")
+	var job, check int64
+	if err := db.DB.QueryRow(`SELECT j.id,r.check_run_id FROM workflow_runs r JOIN workflow_jobs j ON j.workflow_run_id=r.id WHERE r.id=?`, id).Scan(&job, &check); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`CREATE TABLE completion_parent (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE completion_child (id INTEGER REFERENCES completion_parent(id) DEFERRABLE INITIALLY DEFERRED)`,
+		`CREATE TRIGGER fail_commit AFTER UPDATE ON check_runs BEGIN INSERT INTO completion_child VALUES (99); END`,
+	} {
+		if _, err := db.DB.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.completeOnce(context.Background(), id, job, check, "success", "log", "", "", now(), now()); err == nil {
+		t.Fatal("expected commit failure")
+	}
+	for _, query := range []string{
+		`SELECT status FROM workflow_runs WHERE id=?`,
+		`SELECT status FROM workflow_jobs WHERE workflow_run_id=?`,
+		`SELECT status FROM check_runs WHERE id=(SELECT check_run_id FROM workflow_runs WHERE id=?)`,
+	} {
+		var status string
+		if err := db.DB.QueryRow(query, id).Scan(&status); err != nil || status != "in_progress" {
+			t.Fatalf("commit failure persisted a partial completion: %s, %v", status, err)
+		}
+	}
+	if _, err := db.DB.Exec(`DROP TRIGGER fail_commit`); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.completeOnce(context.Background(), id, job, check, "success", "log", "", "", now(), now()); err != nil {
+		t.Fatalf("completion after commit failure: %v", err)
+	}
+}
+
+type completionLog chan string
+
+func (c completionLog) Write(p []byte) (int, error) {
+	select {
+	case c <- string(p):
+	default:
+	}
+	return len(p), nil
+}
+
+func TestCompletionRetriesWithoutRerunningScript(t *testing.T) {
+	db, g, repo, sha := seedRepo(t)
+	shipyard := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "executions")
+	script := filepath.Join(shipyard, "triage", "run-status-triage")
+	if err := os.MkdirAll(filepath.Dir(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho run >> '"+marker+"'\nexit 7\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	id := insertRun(t, db, repo, sha, "queued")
+	if _, err := db.DB.Exec(`UPDATE workflow_runs SET workflow_path='status-triage.yml' WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`CREATE TRIGGER fail_job BEFORE UPDATE ON workflow_jobs WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'test failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	logs := make(completionLog, 10)
+	originalOutput := log.Writer()
+	log.SetOutput(logs)
+	defer log.SetOutput(originalOutput)
+	d := New(testConfig(db, g, shipyard))
+	defer d.Close()
+	select {
+	case message := <-logs:
+		if !strings.Contains(message, "completion for run "+strconvI64(id)+" failed:") || !strings.Contains(message, "test failure") {
+			t.Fatalf("unexpected completion log: %s", message)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("completion failure was not logged")
+	}
+	for _, query := range []string{
+		`SELECT status FROM workflow_runs WHERE id=?`,
+		`SELECT status FROM workflow_jobs WHERE workflow_run_id=?`,
+		`SELECT status FROM check_runs WHERE id=(SELECT check_run_id FROM workflow_runs WHERE id=?)`,
+	} {
+		var status string
+		if err := db.DB.QueryRow(query, id).Scan(&status); err != nil || status != "in_progress" {
+			t.Fatalf("completion was not rolled back: %s, %v", status, err)
+		}
+	}
+	if _, err := db.DB.Exec(`DROP TRIGGER fail_job`); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status, _, _ := runState(t, db, id)
+		if status == "completed" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("completion was not retried")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, query := range []string{
+		`SELECT status,conclusion FROM workflow_runs WHERE id=?`,
+		`SELECT status,conclusion FROM workflow_jobs WHERE workflow_run_id=?`,
+		`SELECT status,conclusion FROM check_runs WHERE id=(SELECT check_run_id FROM workflow_runs WHERE id=?)`,
+	} {
+		var status, conclusion string
+		if err := db.DB.QueryRow(query, id).Scan(&status, &conclusion); err != nil || status != "completed" || conclusion != "failure" {
+			t.Fatalf("terminal result: %s %s, %v", status, conclusion, err)
+		}
+	}
+	var runLog, jobLog, runStarted, jobStarted, checkStarted, runCompleted, jobCompleted, checkCompleted, summary string
+	if err := db.DB.QueryRow(`SELECT r.log_path,j.log_path,r.started_at,j.started_at,c.started_at,r.completed_at,j.completed_at,c.completed_at,c.output_summary FROM workflow_runs r JOIN workflow_jobs j ON j.workflow_run_id=r.id JOIN check_runs c ON c.id=r.check_run_id WHERE r.id=?`, id).Scan(&runLog, &jobLog, &runStarted, &jobStarted, &checkStarted, &runCompleted, &jobCompleted, &checkCompleted, &summary); err != nil {
+		t.Fatal(err)
+	}
+	if runLog == "" || runLog != jobLog || runStarted == "" || runStarted != jobStarted || runStarted != checkStarted || runCompleted == "" || runCompleted != jobCompleted || runCompleted != checkCompleted || !strings.Contains(summary, "exit status 7") {
+		t.Fatalf("inconsistent terminal result: logs %q %q, started %q %q %q, completed %q %q %q, summary %q", runLog, jobLog, runStarted, jobStarted, checkStarted, runCompleted, jobCompleted, checkCompleted, summary)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil || string(data) != "run\n" {
+		t.Fatalf("script executions: %q, %v", data, err)
+	}
+}
+
+func TestCompletionRetryStopsOnClose(t *testing.T) {
+	db, g, repo, sha := seedRepo(t)
+	id := insertRun(t, db, repo, sha, "in_progress")
+	var job, check int64
+	if err := db.DB.QueryRow(`SELECT j.id,r.check_run_id FROM workflow_runs r JOIN workflow_jobs j ON j.workflow_run_id=r.id WHERE r.id=?`, id).Scan(&job, &check); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`CREATE TRIGGER fail_job BEFORE UPDATE ON workflow_jobs BEGIN SELECT RAISE(ABORT,'test failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	logs := make(completionLog, 10)
+	originalOutput := log.Writer()
+	log.SetOutput(logs)
+	defer log.SetOutput(originalOutput)
+	d := NewPaused(testConfig(db, g, t.TempDir()))
+	done := make(chan struct{})
+	go func() {
+		d.complete(context.Background(), id, job, check, "success", "log", "")
+		close(done)
+	}()
+	select {
+	case <-logs:
+	case <-time.After(10 * time.Second):
+		d.Close()
+		<-done
+		t.Fatal("completion failure was not logged")
+	}
+	d.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("completion retry did not stop on close")
 	}
 }
 

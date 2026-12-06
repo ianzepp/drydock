@@ -814,18 +814,40 @@ func (d *Dispatcher) complete(ctx context.Context, runID, jobID, checkRunID int6
 	if len(overrides) > 1 {
 		completed = overrides[1]
 	}
-	tx, err := d.cfg.Store.DB.BeginTx(ctx, nil)
+	for {
+		err := d.completeOnce(ctx, runID, jobID, checkRunID, conclusion, logPath, failure, started, completed, t)
+		if err == nil {
+			return
+		}
+		log.Printf("drydock: completion for run %d failed: %v", runID, err)
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-timer.C:
+		case <-d.ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
+}
+
+func (d *Dispatcher) completeOnce(ctx context.Context, runID, jobID, checkRunID int64, conclusion, logPath, failure, started, completed, t string) error {
+	conn, err := d.cfg.Store.DB.Conn(ctx)
 	if err != nil {
-		return
+		return err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `UPDATE workflow_runs SET status='completed',conclusion=?,log_path=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at) WHERE id=?`, conclusion, logPath, completed, t, started, runID)
 	if err != nil {
-		return
+		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE workflow_jobs SET status='completed',conclusion=?,log_path=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at) WHERE id=?`, conclusion, logPath, completed, t, started, jobID)
 	if err != nil {
-		return
+		return err
 	}
 	if checkRunID > 0 {
 		summary := ""
@@ -837,9 +859,18 @@ func (d *Dispatcher) complete(ctx context.Context, runID, jobID, checkRunID int6
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE check_runs SET status='completed',conclusion=?,completed_at=?,updated_at=?,started_at=COALESCE(NULLIF(?,''),started_at),output_summary=? WHERE id=?`, conclusion, completed, t, started, summary, checkRunID)
 	}
-	if err == nil {
-		_ = tx.Commit()
+	if err != nil {
+		return err
 	}
+	if err = tx.Commit(); err != nil {
+		// A failed SQLite COMMIT can leave the transaction open. database/sql
+		// considers the Tx finished, so roll back on its pinned connection.
+		if _, rollbackErr := conn.ExecContext(context.Background(), `ROLLBACK`); rollbackErr != nil {
+			return fmt.Errorf("commit: %w (rollback: %v)", err, rollbackErr)
+		}
+		return err
+	}
+	return nil
 }
 
 // LogPathFor returns the persisted log path for a job, validating it stays under the data directory.
