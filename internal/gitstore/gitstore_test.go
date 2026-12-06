@@ -455,6 +455,37 @@ func TestProvisionExistingRejectsBadNonDefaultBranch(t *testing.T) {
 	}
 }
 
+func TestProvisionExistingRejectsBrokenRef(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "drydock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.CreateRepo(ctx, "owner", "repo", false, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	g := New(dir)
+	if err := g.Init(ctx, "owner", "repo", "main"); err != nil {
+		t.Fatal(err)
+	}
+	path := g.Path("owner", "repo")
+	ref := filepath.Join(path, "refs", "heads", "broken")
+	contents := []byte("not-an-object-id\n")
+	if err := os.WriteFile(ref, contents, 0600); err != nil {
+		t.Fatal(err)
+	}
+	err = g.ProvisionExisting(ctx, db)
+	if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "refs/heads/broken") {
+		t.Fatalf("expected path and broken ref error, got %v", err)
+	}
+	got, err := os.ReadFile(ref)
+	if err != nil || string(got) != string(contents) {
+		t.Fatalf("broken ref changed: %q, %v", got, err)
+	}
+}
+
 func TestProvisionExistingConcurrentPath(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
