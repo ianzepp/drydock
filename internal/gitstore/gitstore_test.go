@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +14,20 @@ import (
 
 	"github.com/ianzepp/drydock/internal/store"
 )
+
+// initFixture creates an existing repository independently of publication.
+func initFixture(t *testing.T, g *Store, owner, repo, branch string) {
+	t.Helper()
+	path := g.Path(owner, repo)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "--bare", "--initial-branch="+branch, "--", path).CombinedOutput(); err != nil {
+		t.Fatalf("init fixture: %s: %v", out, err)
+	}
+}
+
+func publicationUnsupported() bool { return runtime.GOOS != "linux" && runtime.GOOS != "darwin" }
 
 func TestValidationAndInit(t *testing.T) {
 	for _, v := range []string{"", "-x", "/a", "a..b", "a//b", "a/.b", "a.lock", "a@{b", "a\x00b", "a\\b", "a b", "a~b"} {
@@ -55,7 +70,16 @@ func TestValidationAndInit(t *testing.T) {
 			t.Errorf("accepted repo %q", v)
 		}
 	}
-	if err := s.Init(ctx, "owner", "repo", "main"); err != nil {
+	err := s.Init(ctx, "owner", "repo", "main")
+	if publicationUnsupported() {
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("expected unsupported publication, got %v", err)
+		}
+		if _, err := os.Lstat(s.Path("owner", "repo")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected destination: %v", err)
+		}
+		initFixture(t, s, "owner", "repo", "main")
+	} else if err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(s.Path("owner", "repo"), "HEAD"))
@@ -81,7 +105,16 @@ func TestProvisionExisting(t *testing.T) {
 		}
 	}
 	g := New(dir)
-	if err := g.Init(ctx, "owner", "existing", "different"); err != nil {
+	if publicationUnsupported() {
+		initFixture(t, g, "owner", "existing", "different")
+		if err := g.ProvisionExisting(ctx, db); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("expected unsupported publication, got %v", err)
+		}
+		if _, err := os.Lstat(g.Path("owner", "missing")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected destination: %v", err)
+		}
+		initFixture(t, g, "owner", "missing", "release/v1")
+	} else if err := g.Init(ctx, "owner", "existing", "different"); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
@@ -136,12 +169,21 @@ func TestProvisionExistingRejectsEmptyDirectory(t *testing.T) {
 	if err := os.RemoveAll(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.ProvisionExisting(ctx, db); err != nil {
+	err = g.ProvisionExisting(ctx, db)
+	if publicationUnsupported() {
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("expected unsupported publication, got %v", err)
+		}
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("unexpected destination: %v", err)
+		}
+	} else if err != nil {
 		t.Fatal(err)
-	}
-	head, err := os.ReadFile(filepath.Join(path, "HEAD"))
-	if err != nil || string(head) != "ref: refs/heads/main\n" {
-		t.Fatalf("HEAD: %q %v", head, err)
+	} else {
+		head, err := os.ReadFile(filepath.Join(path, "HEAD"))
+		if err != nil || string(head) != "ref: refs/heads/main\n" {
+			t.Fatalf("HEAD: %q %v", head, err)
+		}
 	}
 }
 
@@ -166,11 +208,21 @@ func TestProvisionExistingInitFailureCanRetry(t *testing.T) {
 		t.Fatalf("failed initialization left a path: %v", err)
 	}
 	t.Setenv("PATH", path)
-	if err := g.ProvisionExisting(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(g.Path("owner", "repo"), "HEAD")); err != nil {
-		t.Fatal(err)
+	err = g.ProvisionExisting(ctx, db)
+	if publicationUnsupported() {
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("expected unsupported publication, got %v", err)
+		}
+		if _, err := os.Lstat(g.Path("owner", "repo")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected destination: %v", err)
+		}
+	} else {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(g.Path("owner", "repo"), "HEAD")); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -228,12 +280,22 @@ func TestInterruptedInitIsNotPublished(t *testing.T) {
 	if _, err := db.CreateRepo(context.Background(), "owner", "repo", false, "release/v1", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.ProvisionExisting(context.Background(), db); err != nil {
-		t.Fatal(err)
-	}
-	head, err := os.ReadFile(filepath.Join(g.Path("owner", "repo"), "HEAD"))
-	if err != nil || string(head) != "ref: refs/heads/release/v1\n" {
-		t.Fatalf("HEAD: %q %v", head, err)
+	err = g.ProvisionExisting(context.Background(), db)
+	if publicationUnsupported() {
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("expected unsupported publication, got %v", err)
+		}
+		if _, err := os.Lstat(g.Path("owner", "repo")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected destination: %v", err)
+		}
+	} else {
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, err := os.ReadFile(filepath.Join(g.Path("owner", "repo"), "HEAD"))
+		if err != nil || string(head) != "ref: refs/heads/release/v1\n" {
+			t.Fatalf("HEAD: %q %v", head, err)
+		}
 	}
 }
 
@@ -424,7 +486,7 @@ func TestInitDoesNotOverwriteConcurrentPath(t *testing.T) {
 	t.Setenv("PATH", bin)
 	t.Setenv("REAL_GIT", realGit)
 	t.Setenv("DEST", g.Path("owner", "repo"))
-	if err := g.Init(context.Background(), "owner", "repo", "main"); !os.IsExist(err) {
+	if err := g.Init(context.Background(), "owner", "repo", "main"); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("expected existing path error, got %v", err)
 	}
 	marker, err := os.ReadFile(filepath.Join(g.Path("owner", "repo"), "marker"))
