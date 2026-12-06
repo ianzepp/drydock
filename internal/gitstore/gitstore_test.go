@@ -296,6 +296,78 @@ func TestRenameNoReplaceFallbackPublishesMissingDestination(t *testing.T) {
 	}
 }
 
+func TestRenameNoReplaceFallbackDoesNotReplaceEmptyDestination(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "destination")
+	if err := os.Mkdir(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dst, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := renameNoReplaceFallback(src, dst); !os.IsExist(err) {
+		t.Fatalf("expected existing destination error, got %v", err)
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("source was moved: %v", err)
+	}
+}
+
+func TestRenameNoReplaceFallbackReservesDestination(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "destination")
+	if err := os.Mkdir(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "marker"), []byte("source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raced := false
+	err := publishFallback(src, dst, func() {
+		raced = true
+		if err := os.Mkdir(dst, 0700); !os.IsExist(err) {
+			t.Fatalf("concurrent creator acquired the reserved destination: %v", err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !raced {
+		t.Fatal("publication window was not exercised")
+	}
+	marker, err := os.ReadFile(filepath.Join(dst, "marker"))
+	if err != nil || string(marker) != "source" {
+		t.Fatalf("destination marker: %q %v", marker, err)
+	}
+}
+
+func TestRenameNoReplaceFallbackFailsWhenReservationFilled(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "destination")
+	if err := os.Mkdir(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "marker"), []byte("source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := publishFallback(src, dst, func() {
+		if err := os.WriteFile(filepath.Join(dst, "marker"), []byte("racing"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err == nil {
+		t.Fatal("expected publication to fail over a filled reservation")
+	}
+	marker, err := os.ReadFile(filepath.Join(dst, "marker"))
+	if err != nil || string(marker) != "racing" {
+		t.Fatalf("racing marker: %q %v", marker, err)
+	}
+	marker, err = os.ReadFile(filepath.Join(src, "marker"))
+	if err != nil || string(marker) != "source" {
+		t.Fatalf("source marker: %q %v", marker, err)
+	}
+}
+
 func TestInitDoesNotOverwriteConcurrentPath(t *testing.T) {
 	realGit, err := exec.LookPath("git")
 	if err != nil {
