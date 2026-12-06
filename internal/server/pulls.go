@@ -334,9 +334,6 @@ func (s *Server) createPull(w http.ResponseWriter, r *http.Request, repo store.R
 	}
 	if err == nil {
 		_, err = tx.Exec(`INSERT INTO event_outbox(repo_id,kind,subject_id,head_ref,head_sha) VALUES(?,'pull_open',?,?,?)`, repo.ID, id, head, headSHA)
-		if err == nil {
-			_, err = tx.Exec(`INSERT OR IGNORE INTO observed_pull_heads(pull_id,sha) VALUES(?,?)`, id, headSHA)
-		}
 	}
 	if err == nil {
 		err = tx.Commit()
