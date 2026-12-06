@@ -92,6 +92,15 @@ func (s *Store) checkBare(ctx context.Context, owner, repo string) error {
 	if strings.TrimSpace(string(out)) != "true" {
 		return errors.New("git reports the path is not a bare repository")
 	}
+	out, err = s.Run(ctx, owner, repo, "for-each-ref", "--format=%(refname)", "refs/heads/")
+	if err != nil {
+		return fmt.Errorf("list branch tips: %w", err)
+	}
+	for _, ref := range strings.Fields(string(out)) {
+		if _, err := s.Run(ctx, owner, repo, "cat-file", "commit", ref+"^{commit}"); err != nil {
+			return fmt.Errorf("branch %s does not resolve to a readable commit: %w", ref, err)
+		}
+	}
 	return nil
 }
 
