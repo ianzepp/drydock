@@ -308,7 +308,7 @@ func TestProvisionExistingConcurrentPath(t *testing.T) {
 	}
 	g := New(dir)
 	bin := t.TempDir()
-	script := "#!/bin/sh\n\"$REAL_GIT\" \"$@\" || exit $?\n/bin/mkdir \"$DEST\" || exit $?\nprintf preserved > \"$DEST/marker\"\n"
+	script := "#!/bin/sh\n\"$REAL_GIT\" \"$@\" || exit $?\nif [ \"$1\" = init ]; then\n  \"$REAL_GIT\" init --bare \"$DEST\" || exit $?\n  printf preserved > \"$DEST/marker\"\nfi\n"
 	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -317,6 +317,10 @@ func TestProvisionExistingConcurrentPath(t *testing.T) {
 	t.Setenv("DEST", g.Path("owner", "repo"))
 	if err := g.ProvisionExisting(ctx, db); err != nil {
 		t.Fatalf("provision concurrent destination: %v", err)
+	}
+	out, err := exec.Command(realGit, "--git-dir="+g.Path("owner", "repo"), "rev-parse", "--is-bare-repository").Output()
+	if err != nil || strings.TrimSpace(string(out)) != "true" {
+		t.Fatalf("destination is not a bare repository: %q %v", out, err)
 	}
 	marker, err := os.ReadFile(filepath.Join(g.Path("owner", "repo"), "marker"))
 	if err != nil || string(marker) != "preserved" {
