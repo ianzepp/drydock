@@ -1,0 +1,29 @@
+{{define "content"}}{{$d := .Data}}
+<div class="layout-split layout-split-left">
+  <nav class="side-nav" aria-label="Workflows">
+    <h2 class="side-title">Actions</h2>
+    <a href="{{$d.AllURL}}" {{if not $d.Workflow}}class="selected" aria-current="page"{{end}}>All workflows</a>
+    {{range $d.Workflows}}<a href="{{index $d.WorkflowURLs .}}" {{if eq . $d.Workflow}}class="selected" aria-current="page"{{end}}>{{icon "play"}} {{.}}</a>{{end}}
+  </nav>
+  <div class="layout-main">
+    <h2 class="section-title">{{if $d.Workflow}}{{$d.Workflow}}{{else}}All workflows{{end}}</h2>
+    <div class="box">
+      <div class="box-header"><strong>Workflow runs</strong></div>
+      {{range $d.Runs}}<div class="box-row run-row">
+        <span class="row-icon check-{{.Class}}">{{icon .Icon}}</span>
+        <div class="row-main">
+          <a class="row-title" href="{{.URL}}">{{.Title}}</a>
+          <div class="row-meta"><strong>{{.Name}}</strong> #{{.Number}}{{if .Event}}: {{.Event}}{{end}}{{if .Actor}} by {{.Actor}}{{end}} · <span class="run-status">{{title .Status}}{{with .Conclusion}} · {{title .}}{{end}}</span></div>
+        </div>
+        <div class="run-branch">{{if .Branch}}<span class="branch branch-sm">{{.Branch}}</span>{{end}}</div>
+        <div class="run-time muted small"><div>{{icon "clock"}} {{ago .Created}}</div>{{with .Duration}}<div>{{.}}</div>{{end}}</div>
+      </div>{{else}}<div class="blankslate">{{icon "play"}}<h3>No workflow runs yet</h3><p>Runs appear here when the dispatcher reacts to labels, pull requests and dispatches.</p></div>{{end}}
+    </div>
+    {{if gt $d.Pages 1}}<nav class="pagination" aria-label="Pagination">
+      {{if $d.PrevURL}}<a href="{{$d.PrevURL}}" rel="prev">‹ Previous</a>{{else}}<span class="disabled">‹ Previous</span>{{end}}
+      <span class="current">Page {{$d.Page}} of {{$d.Pages}}</span>
+      {{if $d.NextURL}}<a href="{{$d.NextURL}}" rel="next">Next ›</a>{{else}}<span class="disabled">Next ›</span>{{end}}
+    </nav>{{end}}
+  </div>
+</div>
+{{end}}

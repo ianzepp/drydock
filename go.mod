@@ -3,6 +3,7 @@ module github.com/ianzepp/drydock
 go 1.24
 
 require (
+	github.com/yuin/goldmark v1.8.7
 	golang.org/x/sys v0.31.0
 	modernc.org/sqlite v1.36.3
 )

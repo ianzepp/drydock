@@ -1,0 +1,44 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{.Title}} · DryDock</title>
+<link rel="stylesheet" href="/-/static/style.css">
+<link rel="icon" href="/-/static/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<header class="app-header">
+  <a class="app-logo" href="/" aria-label="DryDock home">{{icon "drydock"}}<span>DryDock</span></a>
+  {{with .Repo}}<nav class="app-crumbs" aria-label="Repository"><a href="{{.OwnerURL}}">{{.Owner}}</a><span class="sep">/</span><a href="{{.Base}}"><strong>{{.Name}}</strong></a></nav>{{end}}
+  <div class="app-spacer"></div>
+  {{with .Repo}}<form class="app-search" method="get" action="{{.Base}}/issues" role="search"><span class="app-search-icon">{{icon "search"}}</span><input type="search" name="q" placeholder="Search issues" aria-label="Search issues in this repository"></form>{{end}}
+  <div class="app-user">
+    {{if .Writable}}{{with .Repo}}<a class="btn-header" href="{{.Base}}/issues/new" title="New issue" aria-label="New issue">{{icon "plus"}}</a>{{end}}<span class="signed-in" title="Signed in with the API token">{{icon "check"}} Signed in</span>
+    {{else}}<a class="btn-header btn-header-text" href="/-/login?return={{.Return}}">Sign in</a>{{end}}
+  </div>
+</header>
+{{if .Repo}}{{template "repohead" .}}{{end}}
+<main class="container">
+{{template "content" .}}
+</main>
+<footer class="app-footer container">{{icon "drydock"}} DryDock · self-hosted forge for Shipyard</footer>
+</body>
+</html>{{end}}
+
+{{define "repohead"}}{{$r := .Repo}}<div class="repohead">
+  <div class="container">
+    <h1 class="repo-title">
+      <span class="repo-icon">{{if $r.Repo.Private}}{{icon "lock"}}{{else}}{{icon "repo"}}{{end}}</span>
+      <a href="{{$r.OwnerURL}}">{{$r.Owner}}</a><span class="sep">/</span><a href="{{$r.Base}}"><strong>{{$r.Name}}</strong></a>
+      <span class="pill">{{if $r.Repo.Private}}Private{{else}}Public{{end}}</span>
+    </h1>
+    <nav class="tabs repo-tabs" aria-label="Repository">
+      <a href="{{$r.Base}}" {{if eq .Tab "code"}}class="selected" aria-current="page"{{end}}>{{icon "code"}} Code</a>
+      <a href="{{$r.Base}}/issues" {{if eq .Tab "issues"}}class="selected" aria-current="page"{{end}}>{{icon "issue-open"}} Issues <span class="counter">{{$r.OpenIssues}}</span></a>
+      <a href="{{$r.Base}}/pulls" {{if eq .Tab "pulls"}}class="selected" aria-current="page"{{end}}>{{icon "pr-open"}} Pull requests <span class="counter">{{$r.OpenPulls}}</span></a>
+      <a href="{{$r.Base}}/actions" {{if eq .Tab "actions"}}class="selected" aria-current="page"{{end}}>{{icon "play"}} Actions{{if $r.ActiveRuns}} <span class="counter counter-active">{{$r.ActiveRuns}}</span>{{end}}</a>
+    </nav>
+  </div>
+</div>{{end}}

@@ -49,7 +49,7 @@ func run(args []string) int {
 		addr := flags.String("addr", envOr("DRYDOCK_ADDR", "127.0.0.1:8080"), "listen address")
 		dir := flags.String("data-dir", envOr("DRYDOCK_DATA_DIR", "./data"), "data directory")
 		token := flags.String("token", os.Getenv("DRYDOCK_TOKEN"), "API token")
-		uiNoAuth := flags.Bool("ui-no-auth", false, "allow unauthenticated UI access on 127.0.0.1 only")
+		uiNoAuth := flags.Bool("ui-no-auth", false, "allow unauthenticated read-only UI access on 127.0.0.1 only; sign in with the token to make changes")
 		adminUser := flags.String("admin-user", os.Getenv("DRYDOCK_ADMIN_USER"), "administrator username")
 		shipyardDir := flags.String("shipyard-dir", os.Getenv("DRYDOCK_SHIPYARD_DIR"), "Shipyard checkout for native workflow scripts")
 		workers := flags.Int("workers", envInt("DRYDOCK_WORKERS", 4), "native workflow worker slots")

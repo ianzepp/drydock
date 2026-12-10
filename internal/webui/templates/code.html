@@ -1,0 +1,51 @@
+{{define "content"}}{{$d := .Data}}{{$r := .Repo}}
+{{if $d.Empty}}<div class="box">
+  <div class="box-header"><h2 class="box-title">Quick setup</h2></div>
+  <div class="box-body">
+    <p>This repository is empty. Push an existing repository from the command line:</p>
+    <pre class="setup">git remote add drydock {{$d.CloneURL}}
+git push -u drydock {{$r.Repo.DefaultBranch}}</pre>
+  </div>
+</div>
+{{else}}
+<div class="code-toolbar">
+  <details class="dropdown">
+    <summary class="btn btn-sm">{{icon "branch"}} <span class="truncate">{{$d.Ref}}</span> <span class="caret"></span></summary>
+    <div class="dropdown-menu"><div class="dropdown-header">Switch branches</div>{{range $d.Branches}}<a class="dropdown-item{{if eq .Name $d.Ref}} active{{end}}" href="{{.URL}}">{{if eq .Name $d.Ref}}{{icon "check"}}{{end}} {{.Name}}</a>{{end}}</div>
+  </details>
+  <nav class="breadcrumb" aria-label="Path">{{range $i, $c := $d.Crumbs}}{{if $i}}<span class="sep">/</span>{{end}}<a href="{{$c.URL}}">{{if $i}}{{$c.Name}}{{else}}<strong>{{$c.Name}}</strong>{{end}}</a>{{end}}</nav>
+  <div class="app-spacer"></div>
+  <details class="dropdown dropdown-right">
+    <summary class="btn btn-sm btn-primary">{{icon "code"}} Code <span class="caret"></span></summary>
+    <div class="dropdown-menu dropdown-wide"><div class="dropdown-header">Clone over HTTP</div><div class="dropdown-body"><input class="input mono" readonly value="{{$d.CloneURL}}" aria-label="Clone URL"><p class="muted small">Authenticate with any username and the API token.</p></div></div>
+  </details>
+</div>
+<div class="box">
+  <div class="box-header commit-bar">
+    {{template "avatar-sm" $d.Commit.Author}} <strong>{{$d.Commit.Author}}</strong>
+    <span class="truncate commit-subject">{{$d.Commit.Subject}}</span>
+    <span class="app-spacer"></span>
+    <span class="muted"><code>{{short $d.Commit.SHA}}</code> · {{ago $d.Commit.Date}}</span>
+    {{if $d.Commit.Count}}<span class="muted">{{icon "commit"}} {{plural $d.Commit.Count "commit"}}</span>{{end}}
+  </div>
+  {{if eq $d.Kind "blob"}}
+    <div class="file-info">
+      <span class="muted">{{if $d.Lines}}{{plural (len $d.Lines) "line"}} · {{end}}{{bytes $d.Size}}</span>
+      {{if $d.RawView}}<span class="segmented"><a href="?plain=0" {{if $d.Rendered}}class="selected"{{end}}>Preview</a><a href="?plain=1" {{if not $d.Rendered}}class="selected"{{end}}>Code</a></span>{{end}}
+    </div>
+    {{if $d.Binary}}<div class="blankslate">Binary file not shown.</div>
+    {{else if $d.TooLarge}}<div class="blankslate">This file is too large to display.</div>
+    {{else if $d.Rendered}}<article class="markdown-body box-body">{{$d.Rendered}}</article>
+    {{else}}<div class="blob-wrap"><table class="blob"><tbody>{{range $i, $l := $d.Lines}}<tr><td class="num" id="L{{add $i 1}}">{{add $i 1}}</td><td class="code">{{$l}}</td></tr>{{end}}</tbody></table></div>{{end}}
+  {{else}}
+    <table class="files"><tbody>
+      {{if $d.ParentURL}}<tr><td class="file-icon"></td><td><a href="{{$d.ParentURL}}">..</a></td></tr>{{end}}
+      {{range $d.Entries}}<tr><td class="file-icon{{if eq .Type "tree"}} dir{{end}}">{{if eq .Type "tree"}}{{icon "dir"}}{{else}}{{icon "file"}}{{end}}</td><td>{{if .URL}}<a href="{{.URL}}">{{.Name}}</a>{{else}}{{.Name}} <span class="muted">(submodule)</span>{{end}}</td></tr>{{end}}
+    </tbody></table>
+  {{end}}
+</div>
+{{if $d.Readme}}<div class="box readme">
+  <div class="box-header">{{icon "file"}} <strong>{{$d.ReadmeName}}</strong></div>
+  <article class="markdown-body box-body">{{$d.Readme}}</article>
+</div>{{end}}
+{{end}}{{end}}
