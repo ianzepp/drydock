@@ -1,0 +1,36 @@
+{{define "content"}}{{$r := .Repo}}
+<div class="list-toolbar">
+  <nav class="segmented"><a href="{{$r.Base}}/labels" class="selected">{{icon "tag"}} Labels</a><a href="{{$r.Base}}/issues">{{icon "issue-open"}} Issues</a></nav>
+  <span class="app-spacer"></span>
+  {{if .Writable}}<details class="dropdown dropdown-right">
+    <summary class="btn btn-primary">New label</summary>
+    <div class="dropdown-menu dropdown-wide"><form class="dropdown-body stack" method="post" action="{{$r.Base}}/labels/new">{{template "csrf" $}}
+      <label class="form-label" for="new-label-name">Label name</label><input class="input" id="new-label-name" name="name" required>
+      <label class="form-label" for="new-label-desc">Description</label><input class="input" id="new-label-desc" name="description">
+      <label class="form-label" for="new-label-color">Color</label><input class="input input-color" id="new-label-color" type="color" name="color" value="#ededed">
+      <div class="form-actions"><button class="btn btn-primary btn-sm" type="submit">Create label</button></div>
+    </form></div>
+  </details>{{end}}
+</div>
+<div class="box">
+  <div class="box-header"><strong>{{plural (len .Data) "label"}}</strong></div>
+  {{range .Data}}<div class="box-row label-row">
+    <div class="label-col">{{template "label" .}}</div>
+    <div class="label-desc muted small">{{.Description}}</div>
+    <div class="label-count"><a class="muted-link small" href="{{.IssuesURL}}">{{icon "issue-open"}} {{plural .OpenIssues "open issue"}}</a>{{if .OpenPulls}} <span class="muted small">· {{plural .OpenPulls "open pull request"}}</span>{{end}}</div>
+    {{if $.Writable}}<div class="label-actions">
+      <details class="dropdown dropdown-right"><summary class="btn-link">Edit</summary>
+        <div class="dropdown-menu dropdown-wide"><form class="dropdown-body stack" method="post" action="{{$r.Base}}/labels/edit">{{template "csrf" $}}<input type="hidden" name="original" value="{{.Name}}">
+          <label class="form-label">Label name<input class="input" name="name" value="{{.Name}}" required></label>
+          <label class="form-label">Description<input class="input" name="description" value="{{.Description}}"></label>
+          <label class="form-label">Color<input class="input input-color" type="color" name="color" value="#{{if .Color}}{{.Color}}{{else}}ededed{{end}}"></label>
+          <div class="form-actions"><button class="btn btn-primary btn-sm" type="submit">Save changes</button></div>
+        </form></div>
+      </details>
+      <details class="dropdown dropdown-right"><summary class="btn-link btn-link-danger">Delete</summary>
+        <div class="dropdown-menu"><form class="dropdown-body" method="post" action="{{$r.Base}}/labels/delete">{{template "csrf" $}}<input type="hidden" name="original" value="{{.Name}}"><p>Delete this label? It will be removed from every issue and pull request.</p><button class="btn btn-danger btn-sm" type="submit">Delete label</button></form></div>
+      </details>
+    </div>{{end}}
+  </div>{{else}}<div class="blankslate">{{icon "tag"}}<h3>No labels yet</h3></div>{{end}}
+</div>
+{{end}}

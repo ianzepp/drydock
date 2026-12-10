@@ -1,0 +1,18 @@
+{{define "content"}}{{$d := .Data}}{{$run := $d.Run}}
+<p class="back-link"><a class="muted-link" href="{{.Repo.Base}}/actions">← {{$run.Name}}</a></p>
+<h1 class="page-title"><span class="check-{{$run.Class}}">{{icon $run.Icon}}</span> {{$run.Title}} <span class="muted">#{{$run.Number}}</span></h1>
+<div class="box run-summary">
+  <div><div class="muted small">Triggered via {{if $run.Event}}{{$run.Event}}{{else}}dispatch{{end}}</div><div>{{if $run.Actor}}{{template "avatar-sm" $run.Actor}} <strong>{{$run.Actor}}</strong> {{end}}{{ago $run.Created}}</div></div>
+  <div><div class="muted small">Status</div><div><strong>{{title $run.Status}}</strong></div></div>
+  {{if $run.Conclusion}}<div><div class="muted small">Conclusion</div><div class="check-{{$run.Class}}"><strong>{{title $run.Conclusion}}</strong></div></div>{{end}}
+  {{if $run.Duration}}<div><div class="muted small">Total duration</div><div><strong>{{$run.Duration}}</strong></div></div>{{end}}
+  {{if $run.Branch}}<div><div class="muted small">Branch</div><div><span class="branch branch-sm">{{$run.Branch}}</span>{{if $run.SHA}} <a class="mono small" href="{{$d.CommitURL}}">{{short $run.SHA}}</a>{{end}}</div></div>{{end}}
+  {{with $d.Pull}}<div><div class="muted small">Pull request</div><div><a href="{{.URL}}">#{{.Number}} {{.Title}}</a></div></div>{{end}}
+</div>
+<h2 class="section-title">Jobs</h2>
+{{range $d.Jobs}}<details class="box job" {{if .Open}}open{{end}}>
+  <summary class="box-header job-header"><span class="check-{{.Class}}">{{icon .Icon}}</span> <strong>{{.Name}}</strong><span class="app-spacer"></span><span class="muted small">{{title .Status}}{{with .Conclusion}} · {{title .}}{{end}}{{with .Duration}} · {{.}}{{end}}</span></summary>
+  {{if .LogMissing}}<div class="blankslate small">Log not available</div>
+  {{else}}<div class="console">{{if .Truncated}}<div class="console-note">Showing the last 5000 lines</div>{{end}}<table><tbody>{{range $i, $l := .Log}}<tr><td class="num">{{add $i 1}}</td><td class="line">{{$l}}</td></tr>{{end}}</tbody></table></div>{{end}}
+</details>{{else}}<div class="box"><div class="blankslate">No jobs recorded for this run.</div></div>{{end}}
+{{end}}

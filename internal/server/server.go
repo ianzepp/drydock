@@ -27,6 +27,7 @@ import (
 
 type Server struct {
 	uiNoAuth   bool
+	uiCSRF     string
 	store      *store.Store
 	tokenHash  [32]byte
 	adminUser  string
@@ -37,7 +38,7 @@ type Server struct {
 }
 
 func New(s *store.Store, token string, adminUser ...string) *Server {
-	srv := &Server{store: s, git: gitstore.New(s.DataDir), tokenHash: sha256.Sum256([]byte(token))}
+	srv := &Server{store: s, git: gitstore.New(s.DataDir), tokenHash: sha256.Sum256([]byte(token)), uiCSRF: webui.NewCSRFToken()}
 	srv.receiver = dispatcher.NewPaused(dispatcher.Config{Store: s, Git: srv.git, DataDir: s.DataDir})
 	if len(adminUser) > 0 {
 		srv.adminUser = adminUser[0]
@@ -84,7 +85,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			valid = subtle.ConstantTimeCompare(hash[:], s.tokenHash[:]) == 1
 		}
 	}
-	if !valid && s.uiNoAuth && (r.URL.Path == "/" || r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/")) {
+	tokenAuthenticated := valid
+	uiPath := webui.IsUIPath(r)
+	if !valid && s.uiNoAuth && uiPath {
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
 		requestHost := r.Host
 		if h, _, e := net.SplitHostPort(r.Host); e == nil {
@@ -97,10 +100,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		message(w, 401, "Requires authentication")
 		return
 	}
-	if r.URL.Path == "/" || r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/") {
-		webui.Handler{Store: s.store, Backend: uiBackend{s}}.ServeHTTP(w, r)
+	if uiPath {
+		// Only a request carrying the API token may change data through the UI;
+		// --ui-no-auth grants loopback browsers read access alone.
+		webui.Handler{Store: s.store, Backend: uiBackend{s}, Writable: tokenAuthenticated, CSRF: s.uiCSRF, Viewer: s.adminUser}.ServeHTTP(w, r)
 		return
 	}
+	s.api(w, r)
+}
+
+// api routes an authenticated GitHub REST v3 or smart-HTTP git request.
+func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	escaped := r.URL.EscapedPath()
 	lower := strings.ToLower(escaped)
 	if strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {

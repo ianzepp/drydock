@@ -1,0 +1,5 @@
+{{define "content"}}<div class="blankslate blankslate-page">
+  <h2>{{.Data.Message}}</h2>
+  {{with .Data.Detail}}<p>{{.}}</p>{{end}}
+  <p><a href="/">Return to the dashboard</a></p>
+</div>{{end}}

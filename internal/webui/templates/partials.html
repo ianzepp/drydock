@@ -1,0 +1,9 @@
+{{define "csrf"}}<input type="hidden" name="csrf" value="{{.CSRF}}">{{end}}
+
+{{define "label"}}{{if .URL}}<a class="label" href="{{.URL}}" style="{{labelStyle .Color}}"{{with .Description}} title="{{.}}"{{end}}>{{.Name}}</a>{{else}}<span class="label" style="{{labelStyle .Color}}"{{with .Description}} title="{{.}}"{{end}}>{{.Name}}</span>{{end}}{{end}}
+
+{{define "avatar"}}<span class="avatar" style="{{avatar .}}" aria-hidden="true">{{initial .}}</span>{{end}}
+
+{{define "avatar-sm"}}<span class="avatar avatar-sm" style="{{avatar .}}" aria-hidden="true">{{initial .}}</span>{{end}}
+
+{{define "rel"}}<li class="rel"><span class="state-{{.IconClass}}">{{icon .Icon}}</span> <a href="{{.URL}}">{{.Title}}</a> <span class="muted">{{if not .SameRepo}}{{.Repo}}{{end}}#{{.Number}}</span></li>{{end}}

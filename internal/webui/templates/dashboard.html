@@ -1,0 +1,32 @@
+{{define "content"}}{{$d := .Data}}<div class="page-head">
+  <h1>{{if $d.Owner}}{{template "avatar" $d.Owner}} {{$d.Owner}}{{else}}Dashboard{{end}}</h1>
+</div>
+<div class="layout-split">
+  <div class="layout-main">
+    {{if $d.NeedsHuman}}<div class="flash flash-attention">
+      <div>{{icon "people"}} <strong>{{plural $d.NeedsHuman "issue"}} waiting on a human</strong> <span class="muted">(labeled needs:human)</span></div>
+      <ul class="inline-list">{{range $d.Repos}}{{if .NeedsHuman}}<li><a href="{{.NeedsURL}}">{{.Owner}}/{{.Name}}</a> <span class="counter">{{.NeedsHuman}}</span></li>{{end}}{{end}}</ul>
+    </div>{{end}}
+    <div class="box">
+      <div class="box-header"><h2 class="box-title">Repositories <span class="counter">{{$d.Total}}</span></h2></div>
+      {{range $d.Repos}}<div class="box-row repo-row">
+        <div class="repo-row-title"><a href="{{.URL}}">{{.Owner}}/<strong>{{.Name}}</strong></a> <span class="pill">{{if .Private}}Private{{else}}Public{{end}}</span></div>
+        <div class="row-meta">
+          <a class="muted-link" href="{{.URL}}/issues">{{icon "issue-open"}} {{plural .OpenIssues "open issue"}}</a>
+          <a class="muted-link" href="{{.URL}}/pulls">{{icon "pr-open"}} {{plural .OpenPulls "open pull request"}}</a>
+          <span>{{icon "branch"}} {{.DefaultBranch}}</span>
+          {{if .Updated}}<span>Updated {{ago .Updated}}</span>{{end}}
+        </div>
+      </div>{{else}}<div class="blankslate">{{icon "repo"}}<h3>No repositories yet</h3><p>Create one through the API with <code>POST /repos</code>.</p></div>{{end}}
+    </div>
+  </div>
+  <aside class="layout-side">
+    <h2 class="side-title">Recent activity</h2>
+    <ul class="activity">{{range $d.Activity}}<li>
+      <span class="state-{{.IconClass}}">{{icon .Icon}}</span>
+      <div><a class="muted-link small" href="{{.RepoURL}}">{{.Repo}}</a><br><a class="activity-title" href="{{.URL}}">{{.Title}}</a> <span class="muted">#{{.Number}}</span>
+      {{if .Labels}}<div class="labels">{{range .Labels}}{{template "label" .}}{{end}}</div>{{end}}
+      <div class="muted small">Updated {{ago .Updated}}</div></div>
+    </li>{{else}}<li class="muted">Nothing yet.</li>{{end}}</ul>
+  </aside>
+</div>{{end}}

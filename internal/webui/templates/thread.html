@@ -1,0 +1,204 @@
+{{define "content"}}{{$d := .Data}}{{$r := .Repo}}
+<div class="thread-header">
+  <div class="thread-title-row">
+    <h1 class="thread-title"><bdi>{{$d.Title}}</bdi> <span class="thread-number">#{{$d.Number}}</span></h1>
+    <div class="thread-actions">
+      {{if .Writable}}<details class="dropdown dropdown-right">
+        <summary class="btn btn-sm">Edit</summary>
+        <div class="dropdown-menu dropdown-wide"><form class="dropdown-body stack" method="post" action="{{$d.ActionURL}}/edit">{{template "csrf" $}}
+          <label class="form-label" for="edit-title">Title</label>
+          <input class="input" id="edit-title" name="title" value="{{$d.Title}}" required>
+          <div class="form-actions"><button class="btn btn-primary btn-sm" type="submit">Save</button></div>
+        </form></div>
+      </details>{{end}}
+      {{if eq $d.Kind "issues"}}<a class="btn btn-primary btn-sm" href="{{$r.Base}}/issues/new">New issue</a>{{end}}
+    </div>
+  </div>
+  <div class="thread-meta">
+    <span class="state-badge state-badge-{{$d.IconClass}}">{{icon $d.Icon}} {{$d.StateLabel}}</span>
+    {{if eq $d.Kind "pull"}}
+      <span><strong>{{$d.Author}}</strong> {{if $d.Pull.Merged}}merged {{if $d.Pull.MergeCommitSHA}}commit <code>{{short $d.Pull.MergeCommitSHA}}</code> {{end}}into{{else}}wants to merge into{{end}} <span class="branch">{{$d.Pull.BaseRef}}</span> from <span class="branch">{{$d.Pull.HeadRef}}</span></span>
+    {{else}}
+      <span><strong>{{$d.Author}}</strong> opened this issue {{ago $d.Created}} · {{plural $d.Comments "comment"}}</span>
+    {{end}}
+  </div>
+  {{if eq $d.Kind "pull"}}<nav class="tabs thread-tabs" aria-label="Pull request">
+    <a href="{{$d.ThreadURL}}" {{if eq $d.Tab "conversation"}}class="selected" aria-current="page"{{end}}>{{icon "comment"}} Conversation <span class="counter">{{$d.Comments}}</span></a>
+    <a href="{{$d.ThreadURL}}/checks" {{if eq $d.Tab "checks"}}class="selected" aria-current="page"{{end}}>{{icon "check"}} Checks <span class="counter">{{len $d.Checks}}</span></a>
+    <a href="{{$d.ThreadURL}}/files" {{if eq $d.Tab "files"}}class="selected" aria-current="page"{{end}}>{{icon "file"}} Files changed <span class="counter">{{$d.FileCount}}</span></a>
+    <span class="diffstat"><span class="add">+{{$d.Additions}}</span> <span class="del">−{{$d.Deletions}}</span></span>
+  </nav>{{end}}
+</div>
+
+{{if eq $d.Tab "files"}}{{template "files" $}}
+{{else if eq $d.Tab "checks"}}{{template "checks" $}}
+{{else}}
+<div class="thread-layout">
+  <div class="thread-main">
+    <div class="timeline">
+      <div class="timeline-item" id="issue-body">
+        {{template "avatar" $d.Author}}
+        <div class="comment comment-author">
+          <input type="checkbox" class="edit-toggle" id="edit-body" hidden>
+          <div class="comment-header">
+            <span><strong>{{$d.Author}}</strong> <span class="muted">{{if eq $d.Kind "pull"}}opened this pull request{{else}}opened{{end}} {{ago $d.Created}}</span></span>
+            <span class="pill pill-sm">Author</span>
+            {{if .Writable}}<label class="btn-octicon" for="edit-body" title="Edit description">{{icon "pencil"}}</label>{{end}}
+          </div>
+          <div class="comment-body markdown-body">{{if $d.BodyHTML}}{{$d.BodyHTML}}{{else}}<p class="muted"><em>No description provided.</em></p>{{end}}</div>
+          {{if .Writable}}<form class="comment-edit" method="post" action="{{$d.ActionURL}}/edit">{{template "csrf" $}}
+            <textarea class="input textarea" name="body" rows="8" aria-label="Description">{{$d.Body}}</textarea>
+            <div class="form-actions"><label class="btn btn-sm" for="edit-body">Cancel</label><button class="btn btn-primary btn-sm" type="submit">Update comment</button></div>
+          </form>{{end}}
+        </div>
+      </div>
+      {{range $d.Timeline}}
+      {{if eq .Kind "comment"}}<div class="timeline-item" id="issuecomment-{{.ID}}">
+        {{template "avatar" .Author}}
+        <div class="comment">
+          <input type="checkbox" class="edit-toggle" id="edit-{{.ID}}" hidden>
+          <div class="comment-header">
+            <span><strong>{{.Author}}</strong> <span class="muted">commented <a class="muted-link" href="#issuecomment-{{.ID}}">{{ago .Created}}</a>{{if .Edited}} · edited{{end}}</span></span>
+            {{if and $.Writable .Editable}}<span class="comment-tools">
+              <label class="btn-octicon" for="edit-{{.ID}}" title="Edit comment">{{icon "pencil"}}</label>
+              <details class="dropdown dropdown-right"><summary class="btn-octicon" title="Delete comment">{{icon "trash"}}</summary>
+                <div class="dropdown-menu"><form class="dropdown-body" method="post" action="{{$r.Base}}/issues/comments/{{.ID}}/delete">{{template "csrf" $}}<p>Delete this comment? This cannot be undone.</p><button class="btn btn-danger btn-sm" type="submit">Delete</button></form></div>
+              </details>
+            </span>{{end}}
+          </div>
+          <div class="comment-body markdown-body">{{.BodyHTML}}</div>
+          {{if and $.Writable .Editable}}<form class="comment-edit" method="post" action="{{$r.Base}}/issues/comments/{{.ID}}/edit">{{template "csrf" $}}
+            <textarea class="input textarea" name="body" rows="6" aria-label="Comment">{{.Body}}</textarea>
+            <div class="form-actions"><label class="btn btn-sm" for="edit-{{.ID}}">Cancel</label><button class="btn btn-primary btn-sm" type="submit">Update comment</button></div>
+          </form>{{end}}
+        </div>
+      </div>
+      {{else if eq .Kind "review"}}<div class="timeline-item timeline-review">
+        <span class="event-badge review-{{.State}}">{{if eq .State "APPROVED"}}{{icon "check"}}{{else if eq .State "CHANGES_REQUESTED"}}{{icon "changes"}}{{else}}{{icon "eye"}}{{end}}</span>
+        <div class="review-body">
+          <div class="event-line"><strong>{{.Author}}</strong> {{if eq .State "APPROVED"}}approved these changes{{else if eq .State "CHANGES_REQUESTED"}}requested changes{{else if eq .State "DISMISSED"}}had a review dismissed{{else}}reviewed{{end}} {{ago .Created}}</div>
+          {{if .BodyHTML}}<div class="comment"><div class="comment-body markdown-body">{{.BodyHTML}}</div></div>{{end}}
+          {{range .Inline}}<div class="comment inline-comment">
+            <div class="comment-header"><span class="mono small">{{.Path}}{{if .Line}}:{{.Line}}{{end}}</span></div>
+            <div class="comment-body markdown-body">{{.BodyHTML}}</div>
+          </div>{{end}}
+        </div>
+      </div>
+      {{else if eq .Kind "closed"}}<div class="timeline-item timeline-event">
+        <span class="event-badge {{if eq .Reason "not_planned"}}event-draft{{else if eq $d.Kind "pull"}}event-closed{{else}}event-done{{end}}">{{if eq .Reason "not_planned"}}{{icon "issue-np"}}{{else if eq $d.Kind "pull"}}{{icon "pr-closed"}}{{else}}{{icon "issue-closed"}}{{end}}</span>
+        <div class="event-line">This {{if eq $d.Kind "pull"}}pull request{{else}}issue{{end}} was closed{{if eq .Reason "not_planned"}} as not planned{{else if eq .Reason "completed"}} as completed{{end}} {{ago .Created}}</div>
+      </div>
+      {{else if eq .Kind "merged"}}<div class="timeline-item timeline-event">
+        <span class="event-badge event-done">{{icon "pr-merged"}}</span>
+        <div class="event-line">Merged{{if .Body}} commit <code>{{short .Body}}</code>{{end}} into <span class="branch">{{$d.Pull.BaseRef}}</span> {{ago .Created}}</div>
+      </div>{{end}}
+      {{end}}
+
+      {{if eq $d.Kind "pull"}}<div class="timeline-item merge-box-item">
+        <span class="event-badge event-{{if $d.Pull.Merged}}done{{else if eq $d.State "closed"}}closed{{else}}open{{end}}">{{if $d.Pull.Merged}}{{icon "pr-merged"}}{{else}}{{icon "pr-open"}}{{end}}</span>
+        <div class="box merge-box">
+          {{if $d.Checks}}<div class="merge-section">
+            <div class="merge-title check-{{$d.CheckState.State}}">{{if eq $d.CheckState.State "success"}}{{icon "check"}}{{else if eq $d.CheckState.State "failure"}}{{icon "x"}}{{else}}{{icon "dot"}}{{end}} <strong>{{$d.CheckState.Title}}</strong></div>
+            <div class="muted small">{{if $d.CheckState.Passed}}{{$d.CheckState.Passed}} successful{{end}}{{if $d.CheckState.Failed}} · {{$d.CheckState.Failed}} failing{{end}}{{if $d.CheckState.Pending}} · {{$d.CheckState.Pending}} pending{{end}}{{if $d.CheckState.Skipped}} · {{$d.CheckState.Skipped}} skipped{{end}}</div>
+            <ul class="check-list">{{range $d.Checks}}<li class="check-{{.Class}}">{{icon .Icon}} <strong>{{.Name}}</strong> <span class="muted">{{.Summary}}{{with .Duration}} · {{.}}{{end}}</span>{{if .URL}} <a class="check-details" href="{{.URL}}">Details</a>{{end}}</li>{{end}}</ul>
+          </div>{{end}}
+          <div class="merge-section">
+            {{if $d.Pull.Merged}}<div class="merge-title check-done">{{icon "pr-merged"}} <strong>Pull request successfully merged and closed</strong></div>
+            {{else if eq $d.State "closed"}}<div class="merge-title check-failure">{{icon "pr-closed"}} <strong>Closed with unmerged commits</strong></div>
+            {{else if $d.Pull.Mergeable}}<div class="merge-title check-success">{{icon "check"}} <strong>This branch has no conflicts with the base branch</strong></div><div class="muted small">Shipyard merges with a SHA-pinned squash once checks and review pass.</div>
+            {{else if eq $d.Pull.MergeableState "dirty"}}<div class="merge-title check-failure">{{icon "x"}} <strong>This branch has conflicts that must be resolved</strong></div>
+            {{else}}<div class="merge-title check-neutral">{{icon "dot"}} <strong>Merge status unknown</strong></div>{{end}}
+          </div>
+        </div>
+      </div>{{end}}
+
+      <div id="thread-end"></div>
+      {{if .Writable}}<div class="timeline-item timeline-compose">
+        {{template "avatar" $d.Viewer}}
+        <form class="comment compose" method="post" action="{{$d.ActionURL}}/comment">{{template "csrf" $}}
+          <div class="compose-head"><span class="compose-tab">Write</span></div>
+          <div class="compose-body"><textarea class="input textarea" name="body" rows="6" placeholder="Use Markdown to format your comment" aria-label="Comment"></textarea></div>
+          <div class="compose-foot">
+            <span class="muted small">{{icon "code"}} Markdown is supported</span>
+            <span class="app-spacer"></span>
+            {{if eq $d.State "open"}}
+              {{if eq $d.Kind "issues"}}<button class="btn" type="submit" name="op" value="close"><span class="state-done">{{icon "issue-closed"}}</span> Close issue</button><button class="btn" type="submit" name="op" value="close_not_planned"><span class="state-draft">{{icon "issue-np"}}</span> Close as not planned</button>
+              {{else}}<button class="btn" type="submit" name="op" value="close"><span class="state-closed">{{icon "pr-closed"}}</span> Close pull request</button>{{end}}
+            {{else if not $d.Pull.Merged}}<button class="btn" type="submit" name="op" value="reopen">Reopen {{if eq $d.Kind "pull"}}pull request{{else}}issue{{end}}</button>{{end}}
+            <button class="btn btn-primary" type="submit" name="op" value="comment">Comment</button>
+          </div>
+        </form>
+      </div>
+      {{else}}<div class="flash signin-flash"><a href="/-/login?return={{.Return}}">Sign in</a> with the API token to join this conversation.</div>{{end}}
+    </div>
+  </div>
+
+  <aside class="thread-sidebar">
+    <div class="sidebar-item">
+      <div class="sidebar-heading">Assignees</div>
+      {{range $d.Assignees}}<div class="sidebar-user">{{template "avatar-sm" .}} {{.}}</div>{{else}}<span class="muted small">No one assigned</span>{{end}}
+    </div>
+    <div class="sidebar-item">
+      <div class="sidebar-heading">Labels
+        {{if .Writable}}<details class="dropdown dropdown-right"><summary class="btn-octicon" title="Edit labels">{{icon "gear"}}</summary>
+          <div class="dropdown-menu"><div class="dropdown-header">Apply labels to this {{if eq $d.Kind "pull"}}pull request{{else}}issue{{end}}</div>
+            <form method="post" action="{{$d.ActionURL}}/labels">{{template "csrf" $}}
+              <div class="dropdown-scroll">{{range $d.RepoLabels}}<label class="dropdown-item label-option"><input type="checkbox" name="label" value="{{.Name}}" {{if .Checked}}checked{{end}}><span class="label-swatch" style="{{labelStyle .Color}}"></span><span><strong>{{.Name}}</strong>{{with .Description}}<br><span class="muted small">{{.}}</span>{{end}}</span></label>{{else}}<div class="dropdown-body muted small">No labels yet. <a href="{{$r.Base}}/labels">Create one</a>.</div>{{end}}</div>
+              <div class="dropdown-footer"><button class="btn btn-primary btn-sm btn-block" type="submit">Apply</button></div>
+            </form>
+          </div>
+        </details>{{end}}
+      </div>
+      <div class="labels">{{range $d.Labels}}{{template "label" .}}{{else}}<span class="muted small">None yet</span>{{end}}</div>
+    </div>
+    {{if eq $d.Kind "issues"}}
+    <div class="sidebar-item">
+      <div class="sidebar-heading">Relationships</div>
+      {{if or $d.Parent $d.Subs $d.BlockedBy $d.Blocking}}
+        {{with $d.Parent}}<div class="rel-group"><div class="rel-title">Parent issue</div><ul class="rel-list">{{template "rel" .}}</ul></div>{{end}}
+        {{if $d.Subs}}<div class="rel-group"><div class="rel-title">Sub-issues <span class="muted">{{$d.SubDone}} of {{len $d.Subs}}</span></div>
+          <div class="progress" title="{{pct $d.SubDone (len $d.Subs)}}% complete"><span style="{{widthPct $d.SubDone (len $d.Subs)}}"></span></div>
+          <ul class="rel-list">{{range $d.Subs}}{{template "rel" .}}{{end}}</ul></div>{{end}}
+        {{if $d.BlockedBy}}<div class="rel-group"><div class="rel-title">Blocked by{{if $d.OpenBlockers}} <span class="counter counter-danger">{{$d.OpenBlockers}} open</span>{{end}}</div><ul class="rel-list">{{range $d.BlockedBy}}{{template "rel" .}}{{end}}</ul></div>{{end}}
+        {{if $d.Blocking}}<div class="rel-group"><div class="rel-title">Blocking</div><ul class="rel-list">{{range $d.Blocking}}{{template "rel" .}}{{end}}</ul></div>{{end}}
+      {{else}}<span class="muted small">None yet</span>{{end}}
+    </div>
+    <div class="sidebar-item">
+      <div class="sidebar-heading">Development</div>
+      {{if $d.Linked}}<ul class="rel-list">{{range $d.Linked}}{{template "rel" .}}{{end}}</ul>{{else}}<span class="muted small">No linked pull requests</span>{{end}}
+    </div>
+    {{else}}
+    <div class="sidebar-item">
+      <div class="sidebar-heading">Reviews</div>
+      {{if $d.ReviewCount}}<span class="small">{{plural $d.ReviewCount "review"}}</span>{{else}}<span class="muted small">No reviews</span>{{end}}
+    </div>
+    <div class="sidebar-item">
+      <div class="sidebar-heading">Head commit</div>
+      <code class="small">{{short $d.Pull.HeadSHA}}</code>
+    </div>
+    {{end}}
+  </aside>
+</div>
+{{end}}{{end}}
+
+{{define "checks"}}{{$d := .Data}}<div class="box">
+  <div class="box-header"><div class="merge-title check-{{$d.CheckState.State}}">{{if eq $d.CheckState.State "success"}}{{icon "check"}}{{else if eq $d.CheckState.State "failure"}}{{icon "x"}}{{else}}{{icon "dot"}}{{end}} <strong>{{if $d.CheckState.Title}}{{$d.CheckState.Title}}{{else}}No checks reported{{end}}</strong></div>
+  <span class="muted small">on <code>{{short $d.Pull.HeadSHA}}</code></span></div>
+  {{range $d.Checks}}<div class="box-row check-row check-{{.Class}}">{{icon .Icon}} <strong>{{.Name}}</strong> <span class="muted">{{.Summary}}{{with .Duration}} · {{.}}{{end}}</span><span class="app-spacer"></span>{{if .URL}}<a class="btn btn-sm" href="{{.URL}}">Details</a>{{end}}</div>{{else}}<div class="blankslate">No check runs or statuses for the head commit.</div>{{end}}
+</div>{{end}}
+
+{{define "files"}}{{$d := .Data}}
+<div class="files-summary muted">Showing <strong>{{plural $d.FileCount "changed file"}}</strong> with <span class="add">{{plural $d.Additions "addition"}}</span> and <span class="del">{{plural $d.Deletions "deletion"}}</span></div>
+{{if $d.FilesUnavailable}}<div class="flash flash-warn"><strong>Diff unavailable.</strong> The diff for this pull request cannot be produced, usually because its base branch was deleted. The pull request metadata, checks and discussion remain available.</div>{{end}}
+{{if gt (len $d.Files) 1}}<nav class="box file-index"><ul>{{range $d.Files}}<li><a href="#{{.Anchor}}">{{.Name}}</a> <span class="diffstat"><span class="add">+{{.Additions}}</span> <span class="del">−{{.Deletions}}</span></span></li>{{end}}</ul></nav>{{end}}
+{{range $d.Files}}<div class="box diff-file" id="{{.Anchor}}">
+  <div class="box-header diff-file-header">
+    <span class="diffstat"><span class="add">+{{.Additions}}</span> <span class="del">−{{.Deletions}}</span></span>
+    <span class="mono diff-file-name">{{if .Previous}}{{.Previous}} → {{end}}{{.Name}}</span>
+    <span class="pill pill-sm">{{.Status}}</span>
+  </div>
+  {{if .Binary}}<div class="blankslate small">Binary file not shown.</div>
+  {{else if not .Lines}}<div class="blankslate small">No textual changes.</div>
+  {{else}}<div class="blob-wrap"><table class="diff"><tbody>{{range .Lines}}{{if or (eq .Kind "hunk") (eq .Kind "note")}}<tr class="diff-{{.Kind}}"><td class="num" colspan="2"></td><td class="code">{{.Text}}</td></tr>{{else}}<tr class="diff-{{.Kind}}"><td class="num">{{.Old}}</td><td class="num">{{.New}}</td><td class="code"><span class="marker">{{if eq .Kind "add"}}+{{else if eq .Kind "del"}}-{{else}} {{end}}</span>{{.Text}}</td></tr>{{end}}{{end}}</tbody></table></div>{{end}}
+</div>{{end}}
+{{end}}

@@ -1,0 +1,30 @@
+{{define "content"}}{{$d := .Data}}{{$r := .Repo}}
+<h1 class="page-title">Create new issue</h1>
+<form class="thread-layout" method="post" action="{{$r.Base}}/issues/new">{{template "csrf" $}}
+  <div class="thread-main">
+    <div class="timeline-item">
+      {{template "avatar" $d.Viewer}}
+      <div class="comment compose">
+        <div class="compose-body stack">
+          <label class="form-label" for="new-title">Add a title <span class="required">*</span></label>
+          <input class="input input-lg" id="new-title" name="title" value="{{$d.Title}}" placeholder="Title" required autofocus>
+          <label class="form-label" for="new-body">Add a description</label>
+          <textarea class="input textarea" id="new-body" name="body" rows="12" placeholder="Type your description here…">{{$d.Body}}</textarea>
+        </div>
+        <div class="compose-foot">
+          <span class="muted small">{{icon "code"}} Markdown is supported</span>
+          <span class="app-spacer"></span>
+          <a class="btn" href="{{$r.Base}}/issues">Cancel</a>
+          <button class="btn btn-primary" type="submit">Create</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <aside class="thread-sidebar">
+    <div class="sidebar-item">
+      <div class="sidebar-heading">Labels</div>
+      {{range $d.Labels}}<label class="label-option"><input type="checkbox" name="label" value="{{.Name}}"><span class="label-swatch" style="{{labelStyle .Color}}"></span><span><strong>{{.Name}}</strong>{{with .Description}}<br><span class="muted small">{{.}}</span>{{end}}</span></label>{{else}}<span class="muted small">No labels yet. <a href="{{$r.Base}}/labels">Create one</a>.</span>{{end}}
+    </div>
+  </aside>
+</form>
+{{end}}

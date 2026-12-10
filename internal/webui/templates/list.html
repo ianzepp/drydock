@@ -1,0 +1,60 @@
+{{define "content"}}{{$d := .Data}}{{$r := .Repo}}
+<div class="list-toolbar">
+  <form class="filter-form" method="get" action="{{if eq $d.Kind "pull"}}{{$r.Base}}/pulls{{else}}{{$r.Base}}/issues{{end}}" role="search">
+    <span class="filter-icon">{{icon "search"}}</span>
+    <input class="input filter-input" type="search" name="q" value="{{$d.Query}}" aria-label="Filter">
+  </form>
+  <a class="btn" href="{{$r.Base}}/labels">{{icon "tag"}} Labels</a>
+  {{if eq $d.Kind "issues"}}<a class="btn btn-primary" href="{{$r.Base}}/issues/new">New issue</a>{{end}}
+</div>
+{{if $d.Filtered}}<p class="clear-filter"><a class="muted-link" href="{{$d.ClearURL}}"><span class="clear-x">{{icon "x"}}</span> Clear current search query, filters, and sorts</a></p>{{end}}
+<div class="box">
+  <div class="box-header list-header">
+    <div class="list-states">
+      <a href="{{$d.OpenURL}}" {{if eq $d.State "open"}}class="selected"{{end}}>{{if eq $d.Kind "pull"}}{{icon "pr-open"}}{{else}}{{icon "issue-open"}}{{end}} {{$d.OpenCount}} Open</a>
+      <a href="{{$d.ClosedURL}}" {{if eq $d.State "closed"}}class="selected"{{end}}>{{icon "check"}} {{$d.ClosedCount}} Closed</a>
+    </div>
+    <div class="list-filters">
+      <details class="dropdown dropdown-right">
+        <summary class="btn-link">Label <span class="caret"></span></summary>
+        <div class="dropdown-menu"><div class="dropdown-header">Filter by label</div>
+          <a class="dropdown-item" href="{{$d.NoLabelURL}}">Unlabeled</a>
+          {{range $d.Labels}}<a class="dropdown-item" href="{{.URL}}"><span class="label-swatch" style="{{labelStyle .Color}}"></span><span><strong>{{.Name}}</strong>{{with .Description}}<br><span class="muted small">{{.}}</span>{{end}}</span></a>{{end}}
+        </div>
+      </details>
+      <details class="dropdown dropdown-right">
+        <summary class="btn-link">Sort <span class="caret"></span></summary>
+        <div class="dropdown-menu"><div class="dropdown-header">Sort by</div>
+          {{range $d.Sorts}}<a class="dropdown-item{{if .Active}} active{{end}}" href="{{.URL}}"><span class="check-slot">{{if .Active}}{{icon "check"}}{{end}}</span>{{.Name}}</a>{{end}}
+        </div>
+      </details>
+    </div>
+  </div>
+  {{range $d.Rows}}<div class="box-row list-row">
+    <span class="row-icon state-{{.IconClass}}">{{icon .Icon}}</span>
+    <div class="row-main">
+      <a class="row-title" href="{{.URL}}">{{.Title}}</a>
+      {{if .Checks}}<span class="check-icon check-{{.Checks}}" title="Checks: {{.Checks}}">{{if eq .Checks "success"}}{{icon "check"}}{{else if eq .Checks "failure"}}{{icon "x"}}{{else}}{{icon "dot"}}{{end}}</span>{{end}}
+      {{range .Labels}}{{template "label" .}}{{end}}
+      <div class="row-meta">
+        <span>#{{.Number}} {{if eq .State "open"}}opened {{ago .Created}} by {{.Author}}{{else if .Merged}}by {{.Author}} was merged {{ago .Closed}}{{else}}by {{.Author}} was closed {{ago .Closed}}{{end}}</span>
+        {{if .Draft}}<span class="pill pill-sm">Draft</span>{{end}}
+        {{if .HeadRef}}<span class="branch branch-sm">{{.HeadRef}}</span>{{end}}
+        {{if .Blockers}}<span class="row-blocked" title="Open issues blocking this one">{{icon "blocked"}} Blocked by {{.Blockers}}</span>{{end}}
+        {{if .SubTotal}}<span class="row-subs" title="Sub-issues completed">{{icon "subissue"}} {{.SubDone}} of {{.SubTotal}}</span>{{end}}
+      </div>
+    </div>
+    <div class="row-side">{{if .Comments}}<a class="muted-link" href="{{.URL}}" aria-label="{{plural .Comments "comment"}}">{{icon "comment"}} {{.Comments}}</a>{{end}}</div>
+  </div>{{else}}<div class="blankslate">
+    {{if eq $d.Kind "pull"}}{{icon "pr-open"}}{{else}}{{icon "issue-open"}}{{end}}
+    <h3>No results matched your search.</h3>
+    <p>Try a different filter, such as <code>is:closed</code> or <code>label:"needs:human"</code>.</p>
+  </div>{{end}}
+</div>
+{{if gt $d.Pages 1}}<nav class="pagination" aria-label="Pagination">
+  {{if $d.PrevURL}}<a href="{{$d.PrevURL}}" rel="prev">‹ Previous</a>{{else}}<span class="disabled">‹ Previous</span>{{end}}
+  <span class="current">Page {{$d.Page}} of {{$d.Pages}}</span>
+  {{if $d.NextURL}}<a href="{{$d.NextURL}}" rel="next">Next ›</a>{{else}}<span class="disabled">Next ›</span>{{end}}
+</nav>{{end}}
+<p class="protip muted small">{{icon "search"}} Filters: <code>is:open</code> <code>is:closed</code>{{if eq $d.Kind "pull"}} <code>is:merged</code>{{end}} <code>label:name</code> <code>-label:name</code> <code>no:label</code> <code>author:login</code> <code>assignee:login</code> <code>sort:updated-desc</code></p>
+{{end}}

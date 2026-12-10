@@ -1,12 +1,19 @@
-// Package webui provides the read-only browser interface.
+// Package webui serves DryDock's browser interface at GitHub-style paths
+// (/{owner}/{repo}/issues/{n}, /{owner}/{repo}/pull/{n}, ...), so the html_url
+// values the REST API returns open the matching page.
 package webui
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
+	"embed"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"html/template"
+	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -15,449 +22,529 @@ import (
 	"github.com/ianzepp/drydock/internal/store"
 )
 
+//go:embed templates/*.html static/*
+var assets embed.FS
+
 // File is a changed file and its textual patch.
-type File struct{ Filename, Status, Patch string }
+type File struct {
+	Filename         string `json:"filename"`
+	PreviousFilename string `json:"previous_filename"`
+	Status           string `json:"status"`
+	Patch            string `json:"patch"`
+	Additions        int    `json:"additions"`
+	Deletions        int    `json:"deletions"`
+}
+
+// Pull is the live git state of a pull request.
+type Pull struct {
+	HeadRef, HeadSHA, BaseRef, BaseSHA, MergeCommitSHA string
+	Merged, Draft, Mergeable                           bool
+	MergeableState                                     string
+}
+
+// TreeEntry is one row of a git tree listing.
+type TreeEntry struct {
+	Name, Type, Mode string
+	Size             int64
+}
+
+// Commit summarizes the latest commit touching a path.
+type Commit struct {
+	SHA, Subject, Author, Date string
+	Count                      int
+}
 
 // ErrDiffUnavailable reports that a pull request's diff cannot be produced,
 // for example after its base branch is deleted, while the rest of the pull
 // request record stays readable.
 var ErrDiffUnavailable = errors.New("diff unavailable")
 
-// Backend supplies data already subject to the API's git and log safety checks.
+// Backend supplies data already subject to the API's git and log safety checks,
+// and performs writes through the REST API so they emit the same events.
 type Backend interface {
 	Files(*http.Request, store.Repo, int64) ([]File, error)
 	HeadSHA(*http.Request, store.Repo, int64) (string, error)
+	Pull(*http.Request, store.Repo, int64) (Pull, error)
 	Log(*http.Request, store.Repo, int64) (string, error)
+	Branches(*http.Request, store.Repo) ([]string, error)
+	Tree(r *http.Request, repo store.Repo, ref, dir string) ([]TreeEntry, error)
+	Blob(r *http.Request, repo store.Repo, ref, file string) ([]byte, error)
+	LastCommit(r *http.Request, repo store.Repo, ref, path string) (Commit, error)
+	API(r *http.Request, method, path string, body any) (int, []byte)
 }
+
 type Handler struct {
 	Store   *store.Store
 	Backend Backend
-}
-type item struct {
-	Title, Body, State, Meta, URL, Date string
-	Labels                              []string
-	Blocked                             int64
-	ShowBlocked                         bool
-}
-type section struct {
-	Title string
-	Items []item
-}
-type page struct {
-	Title, Base, State, Label string
-	Filter, RunTable          bool
-	Items                     []item
-	Sections                  []section
+	// Writable is set when the request carried the API token; only then may
+	// forms change data.
+	Writable bool
+	// CSRF is the per-process token every form must echo.
+	CSRF string
+	// Viewer is the login UI writes are attributed to, when configured.
+	Viewer string
 }
 
-var view = template.Must(template.New("page").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · DryDock</title><style>
-:root{font-family:system-ui,sans-serif;color:#172335;background:#f4f6fa}body{margin:0}header{background:#20324a;color:white;padding:1rem}header a{color:white}main{max-width:1000px;margin:auto;padding:1rem}a{color:#0759a5;text-decoration:none}a:hover{text-decoration:underline}nav{display:flex;gap:1rem;flex-wrap:wrap;margin:1rem 0}.card{background:white;border:1px solid #d5dde7;border-radius:8px;padding:1rem;margin:.7rem 0;overflow-wrap:anywhere}.badge{display:inline-block;background:#e3eaf4;border-radius:1em;padding:.15em .6em;margin:.1em;font-size:.85em}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-family:ui-monospace,monospace}small{color:#52627a}input,select,button{font:inherit;padding:.4em;max-width:100%}h1{font-size:1.6rem}.table-wrap{overflow-x:auto;background:white}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:.7rem;border-bottom:1px solid #d5dde7}
-</style></head><body><header><a href="/ui">DryDock</a></header><main><h1>{{.Title}}</h1>{{if .Base}}<nav><a href="{{.Base}}/issues">Issues</a><a href="{{.Base}}/pulls">Pull requests</a><a href="{{.Base}}/runs">Workflow runs</a></nav>{{end}}{{if .Filter}}<form method="get"><label>State <select name="state"><option value="open" {{if eq .State "open"}}selected{{end}}>Open</option><option value="closed" {{if eq .State "closed"}}selected{{end}}>Closed</option><option value="all" {{if eq .State "all"}}selected{{end}}>All</option></select></label> <label>Label <input name="label" value="{{.Label}}"></label> <button>Filter</button> <a class="badge" href="?state={{.State}}&amp;label=needs%3Ahuman">needs:human</a></form>{{end}}{{if .RunTable}}<div class="table-wrap"><table><thead><tr><th>Run</th><th>Status</th><th>Conclusion</th><th>Created</th></tr></thead><tbody>{{range .Items}}<tr><td><a href="{{.URL}}">{{.Title}}</a></td><td><span class="badge">{{.State}}</span></td><td>{{.Meta}}</td><td>{{.Date}}</td></tr>{{else}}<tr><td colspan="4">None</td></tr>{{end}}</tbody></table></div>{{else}}{{template "items" .Items}}{{end}}{{range .Sections}}<h2>{{.Title}}</h2>{{template "items" .Items}}{{else}}{{end}}</main></body></html>{{define "items"}}{{range .}}<article class="card">{{if .URL}}<a href="{{.URL}}"><strong>{{.Title}}</strong></a>{{else}}<strong>{{.Title}}</strong>{{end}} {{if .State}}<span class="badge">{{.State}}</span>{{end}}{{range .Labels}}<span class="badge">{{.}}</span>{{end}}{{if .ShowBlocked}}<span class="badge">blocked_by: {{.Blocked}}</span>{{end}}{{if .Meta}}<p><small>{{.Meta}}</small></p>{{end}}{{if .Body}}<pre>{{.Body}}</pre>{{end}}</article>{{else}}<p><small>None</small></p>{{end}}{{end}}`))
+// NewCSRFToken returns a random token for one server process.
+func NewCSRFToken() string {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// reserved first path segments belong to the REST API, never to an owner.
+var reserved = map[string]bool{
+	"api": true, "repos": true, "search": true, "healthz": true, "user": true, "users": true,
+	"orgs": true, "organizations": true, "rate_limit": true, "graphql": true, "meta": true,
+	"notifications": true, "gists": true, "markdown": true, "emojis": true, "events": true,
+	"feeds": true, "app": true, "applications": true, "installation": true, "licenses": true,
+	"issues": true, "zen": true, "octocat": true, "gitignore": true, "authorizations": true,
+}
+
+// IsUIPath reports whether the request targets the browser interface rather
+// than the REST API or a smart-HTTP git endpoint.
+func IsUIPath(r *http.Request) bool {
+	segs, ok := segments(r)
+	if !ok {
+		return false
+	}
+	if len(segs) == 0 {
+		return true
+	}
+	first := segs[0]
+	if first == "ui" || first == "-" {
+		return true
+	}
+	if reserved[first] || !store.ValidName(first) {
+		return false
+	}
+	if len(segs) >= 2 && strings.HasSuffix(segs[1], ".git") {
+		return false
+	}
+	return true
+}
+
+// segments splits the escaped path and unescapes each segment, so an encoded
+// slash stays inside its segment.
+func segments(r *http.Request) ([]string, bool) {
+	raw := strings.Trim(r.URL.EscapedPath(), "/")
+	if raw == "" {
+		return nil, true
+	}
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "%00") || strings.Contains(lower, "%5c") {
+		return nil, false
+	}
+	parts := strings.Split(raw, "/")
+	for i, p := range parts {
+		s, err := url.PathUnescape(p)
+		if err != nil || s == "" {
+			return nil, false
+		}
+		parts[i] = s
+	}
+	return parts, true
+}
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, HEAD, POST")
+		h.errorPage(w, r, http.StatusMethodNotAllowed, "Method not allowed", "")
 		return
 	}
-	if r.URL.Path == "/" {
-		http.Redirect(w, r, "/ui", http.StatusFound)
+	segs, ok := segments(r)
+	if !ok {
+		h.errorPage(w, r, http.StatusNotFound, "Not found", "")
 		return
 	}
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) == 1 && parts[0] == "ui" {
-		h.home(w, r)
+	if len(segs) > 0 && segs[0] == "ui" {
+		h.legacyRedirect(w, r, segs[1:])
 		return
 	}
-	if len(parts) < 4 || len(parts) > 5 || parts[0] != "ui" || !store.ValidName(parts[1]) || !store.ValidName(parts[2]) {
-		http.NotFound(w, r)
+	if len(segs) > 0 && segs[0] == "-" {
+		h.internal(w, r, segs[1:])
 		return
 	}
-	repo, err := h.Store.Repo(r.Context(), parts[1], parts[2])
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	base := "/ui/" + url.PathEscape(repo.Owner.Login) + "/" + url.PathEscape(repo.Name)
-	p := page{Base: base}
-	var id int64
-	if len(parts) == 5 {
-		id, err = strconv.ParseInt(parts[4], 10, 64)
-		if err != nil || id < 1 {
-			http.NotFound(w, r)
+	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		if !h.Writable {
+			h.errorPage(w, r, http.StatusForbidden, "Sign in to make changes", "This page is open read-only. Sign in with the DryDock API token to comment, edit, or label.")
+			return
+		}
+		if !h.sameOrigin(r) || subtle.ConstantTimeCompare([]byte(r.PostFormValue("csrf")), []byte(h.CSRF)) != 1 || h.CSRF == "" {
+			h.errorPage(w, r, http.StatusForbidden, "Request rejected", "The form was stale or came from another site. Reload the page and try again.")
 			return
 		}
 	}
-	switch parts[3] {
-	case "issues":
-		if id == 0 {
-			err = h.issues(r, repo, &p)
-		} else {
-			err = h.issue(r, repo, id, &p)
+	var err error
+	switch len(segs) {
+	case 0:
+		if !h.get(w, r) {
+			return
 		}
-	case "pulls":
-		if id == 0 {
-			err = h.pulls(r, repo, &p)
-		} else {
-			err = h.pull(r, repo, id, &p)
+		err = h.dashboard(w, r)
+	case 1:
+		if !h.get(w, r) {
+			return
 		}
-	case "runs":
-		if id == 0 {
-			err = h.runs(r, repo, &p)
-		} else {
-			err = h.run(r, repo, id, &p)
-		}
+		err = h.owner(w, r, segs[0])
 	default:
-		http.NotFound(w, r)
-		return
+		err = h.repoRoutes(w, r, segs[0], segs[1], segs[2:])
 	}
 	if err != nil {
-		fail(w, err)
+		h.fail(w, r, err)
+	}
+}
+
+// get rejects a POST to a read-only route.
+func (h Handler) get(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodPost {
+		w.Header().Set("Allow", "GET, HEAD")
+		h.errorPage(w, r, http.StatusMethodNotAllowed, "Method not allowed", "")
+		return false
+	}
+	return true
+}
+
+// post rejects a GET to a write-only route.
+func (h Handler) post(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		h.errorPage(w, r, http.StatusMethodNotAllowed, "Method not allowed", "")
+		return false
+	}
+	return true
+}
+
+// sameOrigin requires browser-supplied provenance headers, when present, to
+// name this host; the CSRF token covers clients that send neither.
+func (h Handler) sameOrigin(r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
+}
+
+func (h Handler) legacyRedirect(w http.ResponseWriter, r *http.Request, rest []string) {
+	target := ""
+	switch {
+	case len(rest) == 0:
+		target = "/"
+	case len(rest) >= 3 && store.ValidName(rest[0]) && store.ValidName(rest[1]):
+		base := "/" + url.PathEscape(rest[0]) + "/" + url.PathEscape(rest[1])
+		switch {
+		case rest[2] == "issues" && len(rest) <= 4:
+			target = base + "/issues"
+			if len(rest) == 4 {
+				target += "/" + url.PathEscape(rest[3])
+			}
+		case rest[2] == "pulls" && len(rest) == 3:
+			target = base + "/pulls"
+		case rest[2] == "pulls" && len(rest) == 4:
+			target = base + "/pull/" + url.PathEscape(rest[3])
+		case rest[2] == "runs" && len(rest) == 3:
+			target = base + "/actions"
+		case rest[2] == "runs" && len(rest) == 4:
+			target = base + "/actions/runs/" + url.PathEscape(rest[3])
+		}
+	}
+	if target == "" {
+		h.errorPage(w, r, http.StatusNotFound, "Not found", "")
 		return
 	}
-	render(w, p)
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	http.Redirect(w, r, target, http.StatusMovedPermanently)
+}
+
+func (h Handler) internal(w http.ResponseWriter, r *http.Request, rest []string) {
+	if len(rest) == 1 && rest[0] == "login" {
+		back := safeReturn(r.URL.Query().Get("return"))
+		if h.Writable {
+			http.Redirect(w, r, back, http.StatusSeeOther)
+			return
+		}
+		w.Header().Set("WWW-Authenticate", `Basic realm="DryDock"`)
+		h.errorPage(w, r, http.StatusUnauthorized, "Sign in", "Enter any username and the DryDock API token as the password.")
+		return
+	}
+	if len(rest) == 2 && rest[0] == "static" {
+		if !h.get(w, r) {
+			return
+		}
+		b, err := fs.ReadFile(assets, "static/"+rest[1])
+		if err != nil || strings.Contains(rest[1], "/") {
+			h.errorPage(w, r, http.StatusNotFound, "Not found", "")
+			return
+		}
+		switch {
+		case strings.HasSuffix(rest[1], ".css"):
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		case strings.HasSuffix(rest[1], ".svg"):
+			w.Header().Set("Content-Type", "image/svg+xml")
+		default:
+			w.Header().Set("Content-Type", "application/octet-stream")
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_, _ = w.Write(b)
+		return
+	}
+	h.errorPage(w, r, http.StatusNotFound, "Not found", "")
+}
+
+func (h Handler) repoRoutes(w http.ResponseWriter, r *http.Request, owner, name string, rest []string) error {
+	if !store.ValidName(owner) || !store.ValidName(name) {
+		return sql.ErrNoRows
+	}
+	repo, err := h.Store.Repo(r.Context(), owner, name)
+	if err != nil {
+		return err
+	}
+	c, err := h.repoContext(r, repo)
+	if err != nil {
+		return err
+	}
+	num := func(s string) (int64, bool) {
+		n, err := strconv.ParseInt(s, 10, 64)
+		return n, err == nil && n > 0
+	}
+	n := len(rest)
+	if n == 0 {
+		if !h.get(w, r) {
+			return nil
+		}
+		return h.code(w, r, c, "tree", nil)
+	}
+	switch rest[0] {
+	case "tree", "blob":
+		if !h.get(w, r) {
+			return nil
+		}
+		return h.code(w, r, c, rest[0], rest[1:])
+	case "issues":
+		switch {
+		case n == 1:
+			if h.get(w, r) {
+				return h.issueList(w, r, c)
+			}
+			return nil
+		case n == 2 && rest[1] == "new":
+			if r.Method == http.MethodPost {
+				return h.createIssue(w, r, c)
+			}
+			return h.newIssue(w, r, c)
+		case n == 4 && rest[1] == "comments":
+			id, ok := num(rest[2])
+			if !ok || !h.post(w, r) {
+				return notFoundUnless(ok)
+			}
+			return h.commentAction(w, r, c, id, rest[3])
+		}
+		id, ok := num(rest[1])
+		if !ok {
+			return sql.ErrNoRows
+		}
+		if n == 2 {
+			if h.get(w, r) {
+				return h.issuePage(w, r, c, id)
+			}
+			return nil
+		}
+		if n == 3 && h.post(w, r) {
+			return h.threadAction(w, r, c, "issues", id, rest[2])
+		}
+		return notFoundUnless(n == 3)
+	case "pulls":
+		if n == 1 {
+			if h.get(w, r) {
+				return h.pullList(w, r, c)
+			}
+			return nil
+		}
+		if id, ok := num(rest[1]); ok && n == 2 {
+			http.Redirect(w, r, c.Base+"/pull/"+strconv.FormatInt(id, 10), http.StatusMovedPermanently)
+			return nil
+		}
+		return sql.ErrNoRows
+	case "pull":
+		if n < 2 {
+			return sql.ErrNoRows
+		}
+		id, ok := num(rest[1])
+		if !ok {
+			return sql.ErrNoRows
+		}
+		if n == 2 || (n == 3 && (rest[2] == "files" || rest[2] == "checks")) {
+			if !h.get(w, r) {
+				return nil
+			}
+			tab := "conversation"
+			if n == 3 {
+				tab = rest[2]
+			}
+			return h.pullPage(w, r, c, id, tab)
+		}
+		if n == 3 && h.post(w, r) {
+			return h.threadAction(w, r, c, "pull", id, rest[2])
+		}
+		return notFoundUnless(n == 3)
+	case "actions":
+		if !h.get(w, r) {
+			return nil
+		}
+		if n == 1 {
+			return h.runList(w, r, c)
+		}
+		if n == 3 && rest[1] == "runs" {
+			if id, ok := num(rest[2]); ok {
+				return h.runPage(w, r, c, id)
+			}
+		}
+		return sql.ErrNoRows
+	case "labels":
+		if n == 1 {
+			if h.get(w, r) {
+				return h.labelPage(w, r, c)
+			}
+			return nil
+		}
+		if n == 2 && h.post(w, r) {
+			return h.labelAction(w, r, c, rest[1])
+		}
+		return notFoundUnless(n == 2)
+	}
+	return sql.ErrNoRows
+}
+
+// notFoundUnless returns nil once a method error was already written.
+func notFoundUnless(handled bool) error {
+	if handled {
+		return nil
+	}
+	return sql.ErrNoRows
 }
 
 var errInvalidState = errors.New("invalid state")
 
-func fail(w http.ResponseWriter, err error) {
-	if errors.Is(err, errInvalidState) {
-		http.Error(w, "Invalid state", http.StatusBadRequest)
-		return
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, "Not found", 404)
-	} else {
-		http.Error(w, "Internal server error", 500)
+// apiError carries a failed in-process API write back to the user.
+type apiError struct {
+	status  int
+	message string
+}
+
+func (e apiError) Error() string { return e.message }
+
+func (h Handler) fail(w http.ResponseWriter, r *http.Request, err error) {
+	var ae apiError
+	switch {
+	case errors.As(err, &ae):
+		title := "Could not save the change"
+		if ae.status == http.StatusNotFound {
+			title = "Not found"
+		}
+		h.errorPage(w, r, ae.status, title, ae.message)
+	case errors.Is(err, errInvalidState):
+		h.errorPage(w, r, http.StatusBadRequest, "Invalid state", "Use open, closed, or all.")
+	case errors.Is(err, sql.ErrNoRows):
+		h.errorPage(w, r, http.StatusNotFound, "Not found", "")
+	default:
+		h.errorPage(w, r, http.StatusInternalServerError, "Internal server error", "")
 	}
 }
-func render(w http.ResponseWriter, p page) {
+
+type errorData struct{ Message, Detail string }
+
+func (h Handler) errorPage(w http.ResponseWriter, r *http.Request, status int, msg, detail string) {
+	h.renderStatus(w, r, status, "error", layout{Title: msg, Data: errorData{msg, detail}})
+}
+
+// layout is the data every page template receives.
+type layout struct {
+	Title    string
+	Repo     *repoContext
+	Tab      string
+	CSRF     string
+	Writable bool
+	Return   string
+	Data     any
+}
+
+func (h Handler) render(w http.ResponseWriter, r *http.Request, page string, l layout) error {
+	h.renderStatus(w, r, http.StatusOK, page, l)
+	return nil
+}
+
+func (h Handler) renderStatus(w http.ResponseWriter, r *http.Request, status int, page string, l layout) {
+	l.CSRF = h.CSRF
+	l.Writable = h.Writable
+	l.Return = r.URL.RequestURI()
+	t, ok := pages[page]
 	var b bytes.Buffer
-	if err := view.Execute(&b, p); err != nil {
-		http.Error(w, "Internal server error", 500)
-		return
+	err := errors.New("unknown page")
+	if ok {
+		err = t.ExecuteTemplate(&b, "layout", l)
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err != nil {
+		log.Printf("webui: render %s: %v", page, err)
+		status = http.StatusInternalServerError
+		b.Reset()
+		b.WriteString("Internal server error\n")
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	} else {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
-	_, _ = w.Write(b.Bytes())
+	w.Header().Set("Referrer-Policy", "same-origin")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(b.Bytes())
+	}
 }
-func (h Handler) home(w http.ResponseWriter, r *http.Request) {
-	rows, err := h.Store.DB.QueryContext(r.Context(), `SELECT owner,name,(SELECT count(*) FROM issues WHERE repo_id=repos.id AND state='open'),(SELECT count(*) FROM pull_requests WHERE repo_id=repos.id AND state='open') FROM repos ORDER BY owner,name`)
+
+var pages = map[string]*template.Template{}
+
+func init() {
+	names, err := fs.Glob(assets, "templates/*.html")
 	if err != nil {
-		fail(w, err)
-		return
+		panic(err)
 	}
-	defer rows.Close()
-	p := page{Title: "Repositories"}
-	for rows.Next() {
-		var owner, name string
-		var i, pr int
-		if err = rows.Scan(&owner, &name, &i, &pr); err != nil {
-			break
-		}
-		p.Items = append(p.Items, item{Title: owner + "/" + name, URL: "/ui/" + url.PathEscape(owner) + "/" + url.PathEscape(name) + "/issues", Meta: fmt.Sprintf("%d open issues · %d open pull requests", i, pr)})
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	render(w, p)
-}
-func (h Handler) labels(r *http.Request, id int64, pull bool) ([]string, error) {
-	q := `SELECT l.name FROM labels l JOIN issue_labels x ON x.label_id=l.id WHERE x.issue_id=? ORDER BY l.name`
-	if pull {
-		q = `SELECT l.name FROM labels l JOIN pull_request_labels x ON x.label_id=l.id WHERE x.pull_request_id=? ORDER BY l.name`
-	}
-	rows, err := h.Store.DB.QueryContext(r.Context(), q, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var s string
-		if err = rows.Scan(&s); err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
-}
-func (h Handler) issues(r *http.Request, repo store.Repo, p *page) error {
-	p.Title = repo.FullName + " · Issues"
-	p.Filter = true
-	p.State = r.URL.Query().Get("state")
-	if p.State == "" {
-		p.State = "open"
-	}
-	if p.State != "open" && p.State != "closed" && p.State != "all" {
-		return errInvalidState
-	}
-	p.Label = r.URL.Query().Get("label")
-	rows, err := h.Store.DB.QueryContext(r.Context(), `SELECT i.id,i.number,i.title,i.state,(SELECT count(*) FROM issue_dependencies WHERE issue_id=i.id) FROM issues i WHERE i.repo_id=? AND (?='all' OR i.state=?) AND (?='' OR EXISTS(SELECT 1 FROM issue_labels x JOIN labels l ON l.id=x.label_id WHERE x.issue_id=i.id AND l.name=? COLLATE NOCASE)) ORDER BY i.number DESC`, repo.ID, p.State, p.State, p.Label, p.Label)
-	if err != nil {
-		return err
-	}
-	var ids []int64
-	for rows.Next() {
-		var id, n int64
-		var x item
-		if err = rows.Scan(&id, &n, &x.Title, &x.State, &x.Blocked); err != nil {
-			break
-		}
-		x.Title = fmt.Sprintf("#%d %s", n, x.Title)
-		x.ShowBlocked = true
-		x.URL = fmt.Sprintf("%s/issues/%d", p.Base, n)
-		p.Items = append(p.Items, x)
-		ids = append(ids, id)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for i, id := range ids {
-		p.Items[i].Labels, err = h.labels(r, id, false)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-func (h Handler) issue(r *http.Request, repo store.Repo, n int64, p *page) error {
-	var id int64
-	var x item
-	err := h.Store.DB.QueryRowContext(r.Context(), `SELECT id,title,body,state FROM issues WHERE repo_id=? AND number=?`, repo.ID, n).Scan(&id, &x.Title, &x.Body, &x.State)
-	if err != nil {
-		return err
-	}
-	p.Title = fmt.Sprintf("Issue #%d · %s", n, x.Title)
-	x.Labels, err = h.labels(r, id, false)
-	if err != nil {
-		return err
-	}
-	p.Items = []item{x}
-	for _, rel := range []struct{ title, q string }{{"Blocked by", `SELECT r.owner,r.name,i.number,i.title,i.state FROM issue_dependencies d JOIN issues i ON i.id=d.depends_on_id JOIN repos r ON r.id=i.repo_id WHERE d.issue_id=? ORDER BY i.number`}, {"Blocking", `SELECT r.owner,r.name,i.number,i.title,i.state FROM issue_dependencies d JOIN issues i ON i.id=d.issue_id JOIN repos r ON r.id=i.repo_id WHERE d.depends_on_id=? ORDER BY i.number`}, {"Sub-issues", `SELECT r.owner,r.name,i.number,i.title,i.state FROM sub_issues d JOIN issues i ON i.id=d.child_id JOIN repos r ON r.id=i.repo_id WHERE d.parent_id=? ORDER BY i.number`}} {
-		rows, e := h.Store.DB.QueryContext(r.Context(), rel.q, id)
-		if e != nil {
-			return e
-		}
-		s := section{Title: rel.title}
-		for rows.Next() {
-			var owner, name, title, state string
-			var number int64
-			if e = rows.Scan(&owner, &name, &number, &title, &state); e != nil {
-				break
-			}
-			s.Items = append(s.Items, item{Title: fmt.Sprintf("%s/%s #%d %s", owner, name, number, title), State: state, URL: fmt.Sprintf("/ui/%s/%s/issues/%d", url.PathEscape(owner), url.PathEscape(name), number)})
-		}
-		if e == nil {
-			e = rows.Err()
-		}
-		rows.Close()
-		if e != nil {
-			return e
-		}
-		p.Sections = append(p.Sections, s)
-	}
-	return h.comments(r, p, "Comments", `SELECT COALESCE(d.user_login,''),c.body,COALESCE(d.created_at,'') FROM issue_comments c LEFT JOIN comment_details d ON d.comment_id=c.id WHERE c.issue_id=? ORDER BY c.id`, id)
-}
-func (h Handler) comments(r *http.Request, p *page, title, q string, id int64) error {
-	rows, err := h.Store.DB.QueryContext(r.Context(), q, id)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	s := section{Title: title}
-	for rows.Next() {
-		var x item
-		if err = rows.Scan(&x.Title, &x.Body, &x.Meta); err != nil {
-			return err
-		}
-		s.Items = append(s.Items, x)
-	}
-	p.Sections = append(p.Sections, s)
-	return rows.Err()
-}
-func (h Handler) pulls(r *http.Request, repo store.Repo, p *page) error {
-	p.Title = repo.FullName + " · Pull requests"
-	rows, err := h.Store.DB.QueryContext(r.Context(), `SELECT id,number,title,state FROM pull_requests WHERE repo_id=? ORDER BY number DESC`, repo.ID)
-	if err != nil {
-		return err
-	}
-	var ids, numbers []int64
-	for rows.Next() {
-		var id, n int64
-		var x item
-		if err = rows.Scan(&id, &n, &x.Title, &x.State); err != nil {
-			break
-		}
-		x.Title = fmt.Sprintf("#%d %s", n, x.Title)
-		x.URL = fmt.Sprintf("%s/pulls/%d", p.Base, n)
-		p.Items = append(p.Items, x)
-		ids = append(ids, id)
-		numbers = append(numbers, n)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for i, id := range ids {
-		p.Items[i].Labels, err = h.labels(r, id, true)
-		if err != nil {
-			return err
-		}
-		sha, e := h.Backend.HeadSHA(r, repo, numbers[i])
-		if e != nil {
-			return e
-		}
-		checks, e := h.checks(r, repo.ID, sha)
-		if e != nil {
-			return e
-		}
-		for _, check := range checks {
-			p.Items[i].Labels = append(p.Items[i].Labels, check.Title+": "+check.State+" "+check.Meta)
-		}
-	}
-	return nil
-}
-func (h Handler) pull(r *http.Request, repo store.Repo, n int64, p *page) error {
-	var id int64
-	var x item
-	var head, base, sha, user string
-	err := h.Store.DB.QueryRowContext(r.Context(), `SELECT p.id,p.title,p.body,p.state,d.head_ref,d.base_ref,d.head_sha,d.user_login FROM pull_requests p JOIN pull_request_details d ON d.pull_request_id=p.id WHERE p.repo_id=? AND p.number=?`, repo.ID, n).Scan(&id, &x.Title, &x.Body, &x.State, &head, &base, &sha, &user)
-	if err != nil {
-		return err
-	}
-	sha, err = h.Backend.HeadSHA(r, repo, n)
-	if err != nil {
-		return err
-	}
-	p.Title = fmt.Sprintf("Pull request #%d · %s", n, x.Title)
-	x.Meta = fmt.Sprintf("%s · %s → %s · %s", user, head, base, sha)
-	x.Labels, err = h.labels(r, id, true)
-	if err != nil {
-		return err
-	}
-	p.Items = []item{x}
-	checks, err := h.checks(r, repo.ID, sha)
-	if err != nil {
-		return err
-	}
-	p.Sections = append(p.Sections, section{Title: "Check runs", Items: checks})
-	if err = h.comments(r, p, "Reviews", `SELECT user_login,body,state FROM pr_reviews WHERE pull_request_id=? ORDER BY id`, id); err != nil {
-		return err
-	}
-	if err = h.comments(r, p, "Comments", `SELECT user_login,body,created_at FROM pull_issue_comments WHERE pull_request_id=? ORDER BY id`, id); err != nil {
-		return err
-	}
-	if err = h.comments(r, p, "Review comments", `SELECT user_login,body,path FROM pr_review_comments WHERE pull_request_id=? ORDER BY id`, id); err != nil {
-		return err
-	}
-	files, err := h.Backend.Files(r, repo, n)
-	if err != nil && !errors.Is(err, ErrDiffUnavailable) {
-		return err
-	}
-	s := section{Title: "Changed files"}
-	if err != nil {
-		s.Items = append(s.Items, item{Title: "Diff unavailable", Body: "The diff for this pull request cannot be produced, usually because its base branch was deleted. The pull request metadata, checks and discussion remain available."})
-	}
-	for _, f := range files {
-		s.Items = append(s.Items, item{Title: f.Filename, State: f.Status, Body: f.Patch})
-	}
-	p.Sections = append(p.Sections, s)
-	return nil
-}
-func (h Handler) checks(r *http.Request, repoID int64, sha string) ([]item, error) {
-	rows, err := h.Store.DB.QueryContext(r.Context(), `SELECT name,status,conclusion FROM check_runs WHERE repo_id=? AND head_sha=? ORDER BY id`, repoID, sha)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var result []item
-	for rows.Next() {
-		var x item
-		if err = rows.Scan(&x.Title, &x.State, &x.Meta); err != nil {
-			return nil, err
-		}
-		result = append(result, x)
-	}
-	return result, rows.Err()
-}
-func (h Handler) runs(r *http.Request, repo store.Repo, p *page) error {
-	p.Title = repo.FullName + " · Workflow runs"
-	p.RunTable = true
-	rows, err := h.Store.DB.QueryContext(r.Context(), `SELECT id,name,status,conclusion,created_at FROM workflow_runs WHERE repo_id=? ORDER BY id DESC`, repo.ID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var x item
-		var conclusion, created string
-		if err = rows.Scan(&id, &x.Title, &x.State, &conclusion, &created); err != nil {
-			return err
-		}
-		x.Title = fmt.Sprintf("#%d %s", id, x.Title)
-		x.Meta = conclusion
-		x.Date = created
-		x.URL = fmt.Sprintf("%s/runs/%d", p.Base, id)
-		p.Items = append(p.Items, x)
-	}
-	return rows.Err()
-}
-func (h Handler) run(r *http.Request, repo store.Repo, id int64, p *page) error {
-	var x item
-	var conclusion, created, branch, sha string
-	err := h.Store.DB.QueryRowContext(r.Context(), `SELECT name,status,conclusion,created_at,branch,head_sha FROM workflow_runs WHERE repo_id=? AND id=?`, repo.ID, id).Scan(&x.Title, &x.State, &conclusion, &created, &branch, &sha)
-	if err != nil {
-		return err
-	}
-	p.Title = fmt.Sprintf("Workflow run #%d · %s", id, x.Title)
-	x.Meta = fmt.Sprintf("%s · %s · %s · %s", conclusion, created, branch, sha)
-	p.Items = []item{x}
-	rows, err := h.Store.DB.QueryContext(r.Context(), `SELECT id,name,status,conclusion FROM workflow_jobs WHERE workflow_run_id=? ORDER BY id`, id)
-	if err != nil {
-		return err
-	}
-	s := section{Title: "Jobs and logs"}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		var x item
-		if err = rows.Scan(&id, &x.Title, &x.State, &x.Meta); err != nil {
-			break
-		}
-		ids = append(ids, id)
-		s.Items = append(s.Items, x)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for i, id := range ids {
-		log, e := h.Backend.Log(r, repo, id)
-		if errors.Is(e, sql.ErrNoRows) {
-			s.Items[i].Body = "Log not available"
+	for _, name := range names {
+		page := strings.TrimSuffix(strings.TrimPrefix(name, "templates/"), ".html")
+		if page == "layout" || page == "partials" {
 			continue
 		}
-		if e != nil {
-			return e
-		}
-		s.Items[i].Body = log
+		pages[page] = template.Must(template.New("layout").Funcs(funcs).ParseFS(assets, "templates/layout.html", "templates/partials.html", name))
 	}
-	p.Sections = append(p.Sections, s)
+}
+
+// redirect answers a successful form post.
+func redirect(w http.ResponseWriter, r *http.Request, target string) error {
+	http.Redirect(w, r, target, http.StatusSeeOther)
 	return nil
+}
+
+// safeReturn keeps a post-login redirect on this site. Browsers drop tabs and
+// newlines and treat a backslash as a slash, so any of those could turn a
+// local path into //other.host.
+func safeReturn(back string) string {
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") || strings.ContainsAny(back, "\\") {
+		return "/"
+	}
+	for _, r := range back {
+		if r < ' ' || r == 0x7f {
+			return "/"
+		}
+	}
+	return back
 }
